@@ -352,6 +352,8 @@ To go back to an old version, import that version's image archive and recreate a
 
 * **The status stays on "Waiting for XSX to turn on"**: The receiver never wakes the console. Turn the console on and it connects by itself. The matching reason in the log is `CONSOLE_OFFLINE`.
 
+* **The status is "Console streaming service is not running"**: The console reports being on, but its streaming service (Cloud Streaming Service) is not running, so the receiver cannot create a session. The matching reason in the log is `Missing instance of Cloud Streaming Service`. The receiver keeps retrying: after consecutive failures the wait is 10, 20, 40, then 80 seconds, and 2 minutes from then on. Sessions that fail to set up are deleted. On real hardware this has been seen twice, both after the console woke up by itself at night. Restart the console when it happens.
+
 * **After signing in, the browser shows "This site can't be reached"**: That is expected. When the Microsoft sign-in is done, the browser is taken to `http://localhost/?code=...` on your own machine. Copy the complete URL from the address bar, paste it into the dashboard and click **Finish sign-in**.
 
 * **"The sign-in has expired" or "Sign-in verification failed"**: Finish within 10 minutes of clicking **Sign in**, and use the redirect URL that belongs to that sign-in. Go back to the dashboard and start again.

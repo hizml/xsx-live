@@ -138,6 +138,13 @@ fn log_inbound(seen:&mut HashMap<String,u32>,labels:&HashMap<ChannelId,&'static 
 }
 // 主机不在线（关机或待机）时结束会话的原因；这两种都转入每 60 秒查一次的「等待开机」
 fn is_console_unavailable(reason:&str)->bool{reason=="CONSOLE_OFFLINE"||reason=="CONSOLE_POWER_OFF"}
+// 主机回这句话，说明它的串流服务没在运行，会话建不起来。真机上见过两次，都出现在主机半夜自己醒来之后：
+// 主机报「开着」，但服务没起来，一直到主机被重启才恢复。单独认出来有两个用处：
+// 管理页据此说明原因和处理办法；重试间隔按连续失败加长（见 retry_delay），不再每 10 秒建一次会话
+const STREAM_SERVICE_DOWN_MARK:&str="Missing instance of Cloud Streaming Service";
+// 写进状态文件 details.code 的值，管理页的文字表按它选说明
+const STREAM_SERVICE_DOWN_CODE:&str="CONSOLE_STREAM_SERVICE_DOWN";
+fn is_stream_service_down(reason:&str)->bool{reason.contains(STREAM_SERVICE_DOWN_MARK)}
 // 主机发出 KickForServerShutdown 之后还要几分钟才真正关机，这期间它仍会接受新的串流会话，
 // 一连上就又把它拉住。所以收到这条消息后不重连，直到微软那边报告它不是「开着」为止。
 // 不设超时：主机没关完时接口会一直报「开着」，按时间放行等于又把它连上。
@@ -257,6 +264,7 @@ async fn main()->Result<()> {
  prepare_config();
  let initial=xsx_native::control::ControlState::load().context("Control state")?;
  let (control_tx,mut control)=tokio::sync::watch::channel(initial);
+ let mut failures:u32=0;
  // 接收循环自己留一份发送端：主机关机且「开机自动串流」关着时，要由它来停掉串流
  xsx_native::dashboard::start(control_tx.clone()).await?;
  loop {
@@ -274,7 +282,7 @@ async fn main()->Result<()> {
   xsx_native::health::update("connecting",serde_json::json!({"control_revision":desired.revision}))?;
   let outcome=run_session(shutdown.clone(),control.clone(),desired.revision).await;
   if *shutdown.borrow(){break;}
-  if control.borrow().revision!=desired.revision {continue;}
+  if control.borrow().revision!=desired.revision {failures=0;continue;}
   // 失败原因写进状态文件，管理页据此区分「凭据失效」和「主机不在线」；截断以免异常页面撑大文件
   // 错误链要完整：anyhow 默认的 Display 只有最外层上下文（例如「session setup」），
   // 真正的 HTTP 状态码和响应体在里面一层，排查时全靠它
@@ -282,18 +290,48 @@ async fn main()->Result<()> {
   if reason==SHUTDOWN_REASON{
    handle_console_shutdown(control_tx.clone(),control.clone(),desired.revision,shutdown.clone()).await;continue;
   }
-  let offline=is_console_unavailable(&reason);
-  let delay=if offline{60}else{10};
-  if !reason.is_empty() {log!("SESSION_RETRY delay_seconds={delay} reason={reason}");}
-  xsx_native::health::update(if offline{"waiting_console"}else{"retrying"},serde_json::json!({"retry_seconds":delay,"control_revision":desired.revision,"reason":reason.chars().take(300).collect::<String>()}))?;
-  tokio::select!{
-   _=tokio::time::sleep(Duration::from_secs(delay))=>{},
-   _=shutdown.changed()=>{},
-   _=control.changed()=>{}
-  }
+  failures=schedule_retry(failures,&reason,desired.revision,shutdown.clone(),control.clone()).await?;
  }
  xsx_native::health::update("stopped",serde_json::json!({}))?;
  log!("STOPPED");Ok(())
+}
+// 建会话连续失败后的等待秒数：10、20、40、80，之后固定 120。
+// 一直 10 秒重试的话，主机状态不对时会被连续敲几个小时（真机上见过 6 小时 1300 次）
+fn retry_delay(consecutive_failures:u32,is_offline:bool)->u64{
+ if is_offline{return 60;}
+ let steps:[u64;5]=[10,20,40,80,120];
+ steps[(consecutive_failures.saturating_sub(1).min(4)) as usize]
+}
+// 等待重试期间重写状态文件的最长间隔。状态文件超过 35 秒没更新，健康检查和管理页都按「接收端没反应」处理
+const HEALTH_REFRESH_INTERVAL:Duration=Duration::from_secs(20);
+// 一轮会话结束后：记下失败原因，算出等多久，写状态文件，等完。返回新的连续失败次数
+async fn schedule_retry(failures_before:u32,reason:&str,revision:u64,shutdown:tokio::sync::watch::Receiver<bool>,control:tokio::sync::watch::Receiver<xsx_native::control::ControlState>)->Result<u32>{
+ let offline=is_console_unavailable(reason);
+ // 连续失败只数「建会话、串流」这一段的：主机不在线和会话正常结束都不算，从头再来
+ let failures=if reason.is_empty()||offline{0}else{failures_before+1};
+ let delay=retry_delay(failures,offline);
+ if !reason.is_empty() {log!("SESSION_RETRY delay_seconds={delay} failures={failures} reason={reason}");}
+ let code=if is_stream_service_down(reason){STREAM_SERVICE_DOWN_CODE}else{""};
+ let state=if offline{"waiting_console"}else{"retrying"};
+ // 原因截断，免得异常页面撑大文件
+ let details=serde_json::json!({"retry_seconds":delay,"code":code,"control_revision":revision,"reason":reason.chars().take(300).collect::<String>()});
+ wait_before_retry(delay,state,details,shutdown,control).await?;
+ Ok(failures)
+}
+// 等到下一次重试。等待可能比「状态过期」的时限长，所以每 20 秒把同样的状态重写一遍；
+// 期间停止串流或开关变了就立即结束等待
+async fn wait_before_retry(delay:u64,state:&str,details:serde_json::Value,mut shutdown:tokio::sync::watch::Receiver<bool>,mut control:tokio::sync::watch::Receiver<xsx_native::control::ControlState>)->Result<()>{
+ let deadline=tokio::time::Instant::now()+Duration::from_secs(delay);
+ loop{
+  xsx_native::health::update(state,details.clone())?;
+  let remaining=deadline.saturating_duration_since(tokio::time::Instant::now());
+  if remaining.is_zero(){return Ok(());}
+  tokio::select!{
+   _=tokio::time::sleep(remaining.min(HEALTH_REFRESH_INTERVAL))=>{},
+   _=shutdown.changed()=>return Ok(()),
+   _=control.changed()=>return Ok(())
+  }
+ }
 }
 // 接收端要连的主机地址和端口。XBOX_IP 设了就以它为准（端口用固定的 9002），现有安装的行为不变；
 // 没设时不提前定地址：等微软把主机的连接候选推过来直接采用（真机实测 serverDetails 里是占位假地址，
@@ -316,14 +354,18 @@ async fn run_session(mut shutdown:tokio::sync::watch::Receiver<bool>,control:tok
   let configured=std::env::var("XBOX_SERVER_ID").ok();
   let console=powered_on_console(&consoles,configured.as_deref()).ok_or_else(||anyhow!("CONSOLE_OFFLINE"))?;
   log!("CONSOLE selected=true power_state={}",console.power_state);
-  let cfg=client.create_session(&console.server_id,Some(&console.play_path)).await.context("session setup")?;
-  Ok::<_,anyhow::Error>((client,cfg,console.server_id.clone()))
+  let (cfg,guard)=client.create_session(&console.server_id,Some(&console.play_path)).await.context("session setup")?;
+  Ok::<_,anyhow::Error>((client,cfg,console.server_id.clone(),guard))
  };
- let (client,cfg,console_id)=tokio::select! {
+ // setup 没走到这里就被丢掉（170 秒超时、停止串流、开关变化、中途报错）时，
+ // 守卫随 future 一起 Drop，在后台把建了一半的会话删掉
+ let (client,cfg,console_id,guard)=tokio::select! {
   value=tokio::time::timeout(Duration::from_secs(170),setup)=>value.context("Session setup timed out")??,
   _=shutdown.changed()=>return Ok(()),
   _=wait_for_revision_change(control.clone(),revision)=>return Ok(())
  };
+ // 会话交给正常流程，之后由下面的收尾逻辑负责删
+ guard.disarm();
  let pulse_client=client.clone();let pulse_path=cfg.session_path.clone();
  let pulse_seconds=(cfg.keep_alive_pulse_seconds.unwrap_or(30)as u64/2).clamp(10,20);
  let keep_task=tokio::spawn(async move {
@@ -488,6 +530,23 @@ mod tests {
   assert!(is_console_unavailable("CONSOLE_POWER_OFF"));
   assert!(!is_console_unavailable("Server disconnected: KickForBeingIdle"));
   assert!(!is_console_unavailable(""));
+ }
+ #[test]
+ fn retry_waits_longer_after_each_failure_and_stops_growing(){
+  // 主机在线时：10、20、40、80，之后固定 120
+  assert_eq!((1..=8).map(|n|retry_delay(n,false)).collect::<Vec<_>>(),[10,20,40,80,120,120,120,120]);
+  assert_eq!(retry_delay(0,false),10,"没有连续失败时和以前一样等 10 秒");
+  assert_eq!(retry_delay(0,true),60);
+  assert_eq!(retry_delay(50,true),60,"主机不在线时固定每 60 秒查一次，和失败多少次无关");
+ }
+ #[test]
+ fn missing_streaming_service_is_told_apart_from_other_failures(){
+  // 真机上见到的原文（已截短）
+  let real="session setup: Streaming error: Session failed to provision: Failed - Some(ErrorDetails { code: Some(\"AgentCommandError\"), message: Some(\"Agent : -2147019873 : Missing instance of Cloud Streaming Service at xbox\\\\streaming\\\\managementservice\\\\xboxstreaminghelper.cpp:1349\"";
+  assert!(is_stream_service_down(real));
+  assert!(!is_stream_service_down("session setup: Streaming error: Timeout waiting for session to be ready"));
+  assert!(!is_stream_service_down("CONSOLE_OFFLINE"));
+  assert!(!is_console_unavailable(real),"主机报的是开着，不能当成不在线");
  }
  #[test]
  fn server_shutdown_ends_the_session_with_its_own_marker(){

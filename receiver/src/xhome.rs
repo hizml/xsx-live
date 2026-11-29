@@ -260,6 +260,53 @@ struct SdpExchangeResponse {
 /// "nano" name, this value configures the WebRTC transport — it never varies.
 const NANO_VERSION: &str = "V3;WebrtcTransport.dll";
 
+/// 建会话期间的守卫：create_session 一建好会话就记下它的路径；
+/// 如果最后没能交给正常流程（等待就绪失败、超时、被取消、后面报错），
+/// 就在 Drop 时起一个任务把这个会话删掉。不在主机上留建了却没人管的会话——
+/// 真机上出现过建会话失败后不删、每 10 秒再建一个，六小时在主机上留了一千多个
+pub struct SessionGuard(Option<String>);
+
+/// abandon_session 的结果，守卫 Drop 时按它写日志
+#[derive(Debug, PartialEq)]
+enum SessionCleanup { Deleted, NoCredentials, Failed(String) }
+
+impl SessionGuard {
+    fn arm(path: &str) -> Self { Self(Some(path.to_owned())) }
+    /// 交给正常流程了，之后由收尾逻辑负责删
+    pub fn disarm(mut self) { self.0.take(); }
+    /// 还没 disarm 时给出会话路径
+    #[cfg(test)]
+    fn armed_path(&self) -> Option<&str> { self.0.as_deref() }
+}
+
+// 删掉一个没人接手的会话。走到这里时原来的 client 多半已经没了（future 被丢掉），重新登录一次专门用来删。
+// 没有凭据就到此为止，不发任何请求
+async fn abandon_session(path: &str, auth: XboxAuth) -> SessionCleanup {
+    if !auth.load_cached_tokens().await.unwrap_or(false) { return SessionCleanup::NoCredentials; }
+    let mut client = XHomeClient::new(auth);
+    if let Err(e) = client.login().await { return SessionCleanup::Failed(format!("login failed: {e:#}")); }
+    match client.delete_session(path).await {
+        Ok(()) => SessionCleanup::Deleted,
+        Err(e) => SessionCleanup::Failed(format!("{e:#}")),
+    }
+}
+
+impl Drop for SessionGuard {
+    fn drop(&mut self) {
+        let Some(path) = self.0.take() else { return };
+        // 结果要能从 receiver.log 里查到，所以用项目的 log 宏，不用 tracing
+        crate::log!("SESSION_ABANDON path={path}");
+        tokio::spawn(async move {
+            let outcome = match abandon_session(&path, XboxAuth::new()).await {
+                SessionCleanup::Deleted => "deleted=true".to_owned(),
+                SessionCleanup::NoCredentials => "deleted=false reason=no credentials".to_owned(),
+                SessionCleanup::Failed(reason) => format!("deleted=false reason={reason}"),
+            };
+            crate::log!("SESSION_ABANDONED {outcome} path={path}");
+        });
+    }
+}
+
 impl XHomeClient {
     pub fn new(auth: XboxAuth) -> Self {
         Self {
@@ -382,7 +429,7 @@ impl XHomeClient {
         &mut self,
         server_id: &str,
         play_path: Option<&str>,
-    ) -> Result<StreamConfig> {
+    ) -> Result<(StreamConfig, SessionGuard)> {
         // Ensure we're logged in
         if self.gs_token.is_none() {
             self.login().await?;
@@ -477,6 +524,7 @@ impl XHomeClient {
 
         // If session is provisioning, we need to poll until it's ready
         let session_path = session_response.session_path.clone();
+        let guard = SessionGuard::arm(&session_path);
         let (exchange_response, server_details, keepalive_seconds) =
             if session_response.state.as_deref() == Some("Provisioning") {
                 info!("Session is provisioning, waiting for it to be ready...");
@@ -510,14 +558,14 @@ impl XHomeClient {
             debug!("SDP answer will be obtained during exchange");
         }
 
-        Ok(StreamConfig {
+        Ok((StreamConfig {
             session_id: session_response.session_id,
             session_path,
             exchange_response: exchange_response.unwrap_or_default(),
             gs_token: gs_token.to_string(),
             keep_alive_pulse_seconds: keepalive_seconds,
             server_details,
-        })
+        }, guard))
     }
 
     /// Extract SDP from a response string (handles both raw SDP and JSON-wrapped SDP)
@@ -1427,5 +1475,28 @@ impl XHomeClient {
         }
 
         Ok(format!("{}", status))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // 没有凭据时清理到此为止，不发任何请求。用不存在的凭据文件，保证测试不碰网络
+    #[tokio::test]
+    async fn abandoning_a_session_without_credentials_makes_no_request() {
+        let auth = XboxAuth::at(std::env::temp_dir().join(format!("xsx-absent-{}.json", std::process::id())));
+        assert_eq!(abandon_session("v5/sessions/one", auth).await, SessionCleanup::NoCredentials);
+    }
+
+    // disarm 之后守卫不再持有会话，随即 Drop。这个用例不在运行时里跑：Drop 要是还想起清理任务，会因为没有运行时而 panic
+    #[test]
+    fn a_disarmed_guard_no_longer_holds_the_session() {
+        let armed = SessionGuard::arm("v5/sessions/one");
+        assert_eq!(armed.armed_path(), Some("v5/sessions/one"));
+        let handed_over = SessionGuard::arm("v5/sessions/two");
+        assert_eq!(handed_over.armed_path(), Some("v5/sessions/two"));
+        handed_over.disarm();
+        armed.disarm();
     }
 }

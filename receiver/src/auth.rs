@@ -9,6 +9,9 @@ pub struct XboxAuth { path:PathBuf }
 static SESSION_LOCK:tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 impl XboxAuth {
  pub fn new()->Self{Self{path:std::env::var_os("XBOX_AUTH_FILE").map(PathBuf::from).unwrap_or_else(||PathBuf::from("/auth/session.json"))}}
+ // 测试用：指定凭据文件的位置
+ #[cfg(test)]
+ pub(crate) fn at(path:impl Into<PathBuf>)->Self{Self{path:path.into()}}
  fn read(&self)->Result<Value>{Ok(serde_json::from_slice(&std::fs::read(&self.path)?)?)}
  fn save(&self,d:&Value)->Result<()>{
   let tmp=self.path.with_extension(format!("tmp-{}",std::process::id()));

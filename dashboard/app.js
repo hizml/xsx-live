@@ -65,6 +65,10 @@ const WAITING_TEXTS={
  CONSOLE_SHUTTING_DOWN:{title:"state_shutting_down_title",detail:"state_shutting_down_detail"},
  default:{title:"state_waiting_title",detail:"state_waiting_detail"}
 };
+// 「等待重连」时按状态文件里的原因代码换说明（i18n.js 里的键）；没有专门说明的原因用默认文案
+const RETRYING_TEXTS={
+ CONSOLE_STREAM_SERVICE_DOWN:{title:"state_service_down_title",detail:"state_service_down_detail"}
+};
 // 这几种状态下接收端本来就报得慢，超过这个秒数没更新才算过期；其余状态是 35 秒
 const STALE_AFTER={connecting:180,waiting_console:90};
 const ACTION_TOASTS={start:"toast_started",stop:"toast_stopping",restart:"toast_reconnecting"};
@@ -76,7 +80,7 @@ function pickStateText(receiver,control,details,media,age){
  if(age>(STALE_AFTER[receiver.state]||35))return STATE_TEXTS.stale;
  if(receiver.state==="streaming"&&media.active)return STATE_TEXTS.live;
  if(receiver.state==="waiting_console")return WAITING_TEXTS[details.reason]||WAITING_TEXTS.default;
- if(receiver.state==="retrying")return STATE_TEXTS.retrying;
+ if(receiver.state==="retrying")return RETRYING_TEXTS[details.code]||STATE_TEXTS.retrying;
  if(receiver.state==="connecting")return STATE_TEXTS.connecting;
  return STATE_TEXTS.preparing;
 }
