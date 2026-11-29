@@ -390,7 +390,7 @@ async fn run_session(mut shutdown:tokio::sync::watch::Receiver<bool>,control:tok
  };
  keep_task.abort();let _=keep_task.await;power_task.abort();let _=power_task.await;
  match tokio::time::timeout(Duration::from_secs(8),client.delete_session(&cfg.session_path)).await{
-  Ok(Ok(_))=>log!("SESSION_CLOSED"),_=>log!("SESSION_CLOSE pending_expiry=true")
+  Ok(Ok(status))=>log!("SESSION_CLOSED http={status}"),_=>log!("SESSION_CLOSE pending_expiry=true")
  }
  result
 }

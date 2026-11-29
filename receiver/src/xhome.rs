@@ -268,7 +268,10 @@ pub struct SessionGuard(Option<String>);
 
 /// abandon_session 的结果，守卫 Drop 时按它写日志
 #[derive(Debug, PartialEq)]
-enum SessionCleanup { Deleted, NoCredentials, Failed(String) }
+enum SessionCleanup { Gone(reqwest::StatusCode), NoCredentials, Failed(String) }
+
+// 删除请求得到回应后会话是不是确实不在了：2xx 是删掉了，404 是本来就不在；其余状态码不算
+fn session_gone(status: reqwest::StatusCode) -> bool { status.is_success() || status.as_u16() == 404 }
 
 impl SessionGuard {
     fn arm(path: &str) -> Self { Self(Some(path.to_owned())) }
@@ -286,7 +289,7 @@ async fn abandon_session(path: &str, auth: XboxAuth) -> SessionCleanup {
     let mut client = XHomeClient::new(auth);
     if let Err(e) = client.login().await { return SessionCleanup::Failed(format!("login failed: {e:#}")); }
     match client.delete_session(path).await {
-        Ok(()) => SessionCleanup::Deleted,
+        Ok(status) => SessionCleanup::Gone(status),
         Err(e) => SessionCleanup::Failed(format!("{e:#}")),
     }
 }
@@ -298,7 +301,7 @@ impl Drop for SessionGuard {
         crate::log!("SESSION_ABANDON path={path}");
         tokio::spawn(async move {
             let outcome = match abandon_session(&path, XboxAuth::new()).await {
-                SessionCleanup::Deleted => "deleted=true".to_owned(),
+                SessionCleanup::Gone(status) => format!("deleted={} http={status}", session_gone(status)),
                 SessionCleanup::NoCredentials => "deleted=false reason=no credentials".to_owned(),
                 SessionCleanup::Failed(reason) => format!("deleted=false reason={reason}"),
             };
@@ -1404,7 +1407,9 @@ impl XHomeClient {
 
     /// End a streaming session: `DELETE /{sessionPath}`, as xbox-xcloud-player's
     /// `Stream.stop()` does. Bounded at 5 s so a disconnect never waits on the service.
-    pub async fn delete_session(&self, session_path: &str) -> Result<()> {
+    /// Returns the HTTP status: the service answers even when it did not end the session,
+    /// so callers need the status to log what actually happened.
+    pub async fn delete_session(&self, session_path: &str) -> Result<reqwest::StatusCode> {
         let gs_token = self
             .gs_token
             .as_ref()
@@ -1429,8 +1434,9 @@ impl XHomeClient {
         .await
         .map_err(|_| XboxError::ConnectionError("Timeout ending session".to_string()))?
         .map_err(XboxError::NetworkError)?;
-        info!("Session end ({}): {}", session_path, response.status());
-        Ok(())
+        let status = response.status();
+        info!("Session end ({}): {}", session_path, status);
+        Ok(status)
     }
 
     /// Keep session alive with heartbeat
@@ -1487,6 +1493,14 @@ mod tests {
     async fn abandoning_a_session_without_credentials_makes_no_request() {
         let auth = XboxAuth::at(std::env::temp_dir().join(format!("xsx-absent-{}.json", std::process::id())));
         assert_eq!(abandon_session("v5/sessions/one", auth).await, SessionCleanup::NoCredentials);
+    }
+
+    // 删除请求得到 2xx 或 404 才算会话不在了，其余状态码不能记成「已删除」
+    #[test]
+    fn only_a_success_or_not_found_reply_counts_as_gone() {
+        use reqwest::StatusCode;
+        for code in [200, 204, 404] { assert!(session_gone(StatusCode::from_u16(code).unwrap()), "{code}"); }
+        for code in [401, 409, 500, 503] { assert!(!session_gone(StatusCode::from_u16(code).unwrap()), "{code}"); }
     }
 
     // disarm 之后守卫不再持有会话，随即 Drop。这个用例不在运行时里跑：Drop 要是还想起清理任务，会因为没有运行时而 panic
