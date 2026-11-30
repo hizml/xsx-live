@@ -64,7 +64,7 @@ const STATE_TEXTS={
 const WAITING_TEXTS={
  CONSOLE_SHUTTING_DOWN:{title:"state_shutting_down_title",detail:"state_shutting_down_detail"},
  CONSOLE_IDLE:{title:"state_console_idle_title",detail:"state_console_idle_detail"},
- CONSOLE_SELF_WAKE:{title:"state_self_wake_title",detail:"state_self_wake_detail"},
+ CONSOLE_STATUS_UNKNOWN:{title:"state_console_unknown_title",detail:"state_console_unknown_detail"},
  default:{title:"state_waiting_title",detail:"state_waiting_detail"}
 };
 // 「等待重连」时按状态文件里的原因代码换说明（i18n.js 里的键）；没有专门说明的原因用默认文案

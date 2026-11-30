@@ -254,7 +254,7 @@ Open the dashboard in a browser:
 * **Live monitoring**: resolution (up to 2560×1440), frame rate, bitrate and streaming time.
 * **Preview**: open a low-latency muted preview on demand.
 * **Xbox account**: sign in to the Microsoft account. Signing in is not allowed while valid credentials exist, so other devices on the LAN cannot replace them.
-* **Start streaming when the console turns on**: streaming stops when the console shuts down. When this is on, streaming starts by itself once the console is on and a game or app is open in the foreground, so the console is not streamed when it wakes up by itself at night to check for updates; when off, tap **Start streaming** yourself.
+* **Start streaming when the console turns on**: streaming stops when the console shuts down. When this is on, streaming starts by itself once the console is on and a game or app is open in the foreground, so the console is not streamed when it wakes up by itself at night to check for updates; once started it keeps going until the console shuts down. When off, tap **Start streaming** yourself.
 * **Language**: switch between "中文" and "EN" at the top right of the page. See "Languages" below.
 
 The dashboard accepts access by IP plus port, or by `localhost` plus port, for example `http://192.168.1.10:31099/`; on the machine itself, `http://localhost:31099/` or `http://127.0.0.1:31099/` works. Other hostnames return 403. This defends against DNS rebinding: a site on the public Internet can point its own domain at your LAN IP and let your browser reach the dashboard and its API on its behalf. `localhost` is always resolved to the machine itself by the browser, so an attacker cannot control it, and it is allowed.
@@ -325,6 +325,7 @@ xsx-files/
 ├── state/
 │   ├── control.json       Current state of the streaming switch and "start on power-on"
 │   ├── status.json        Current state of the receiver, read by the dashboard
+│   ├── stream_armed      Empty file: streaming has been allowed for the console's current power-on. Removed when the console turns off
 │   ├── receiver.log       Receiver log. Rotated to receiver.previous.log when it passes 20MB
 │   └── ffmpeg.log         Output of ffmpeg. Appears once a session has been set up
 └── www/                   Player page (index.html and its library). Written on start and read by the media server
@@ -352,7 +353,7 @@ To go back to an old version, import that version's image archive and recreate a
 
 * **The status stays on "Waiting for XSX to turn on"**: The receiver never wakes the console. Turn the console on and it connects by itself. The matching reason in the log is `CONSOLE_OFFLINE`.
 
-* **The status is "Console is on. Streaming starts when you open a game or app"**: This is intended. The receiver starts streaming by itself only while a game or app is open in the foreground on the console, not on the home screen, so a console that wakes up by itself at night to check for updates is not kept streaming. Streaming starts within about a minute after you open a game or app; tap "Reconnect XSX" to see the home screen right away. For this the receiver requests one more token from Microsoft and reads the console's foreground app once a minute (read-only, no commands are sent to the console). When it cannot read it, it falls back to the time of day and does not start streaming by itself when the console turns on between 02:00 and 06:00.
+* **The status is "Console is on. Streaming starts when you open a game or app"**: This is intended. The receiver starts streaming by itself only while a game or app is open in the foreground on the console, not on the home screen, so a console that wakes up by itself at night to check for updates is not kept streaming. Streaming starts within about a minute after you open a game or app, and keeps going after you quit back to the home screen, until the console shuts down or you stop it; tap "Reconnect XSX" to see the home screen right away. For this the receiver requests one more token from Microsoft and reads the console's foreground app once a minute (read-only, no commands are sent to the console). When the foreground cannot be read (no answer, an error, or the console not in its normal on state) streaming does not start by itself, the dashboard says "Cannot read the console's foreground app", and it retries once a minute.
 
 * **The status is "Console streaming service is not running"**: The console reports being on, but its streaming service (Cloud Streaming Service) is not running, so the receiver cannot create a session. The matching reason in the log is `Missing instance of Cloud Streaming Service`. The receiver keeps retrying: after consecutive failures the wait is 10, 20, 40, then 80 seconds, and 2 minutes from then on. Sessions that fail to set up are deleted. On real hardware this has been seen twice, both after the console woke up by itself at night. Restart the console when it happens.
 
