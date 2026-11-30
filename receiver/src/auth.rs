@@ -1,12 +1,28 @@
 use crate::error::{Result,XboxError};
 use chrono::{DateTime,Utc};
 use serde_json::{Value,json};
-use std::{path::PathBuf,os::unix::fs::OpenOptionsExt,io::Write};
+use std::{path::PathBuf,os::unix::fs::OpenOptionsExt,io::Write,sync::atomic::{AtomicBool,Ordering},time::Duration};
+// 向 XSTS 申请令牌时声明的用途。串流和主机管理是两个用途，各发各的令牌，不能混用
+const STREAMING_RELYING_PARTY:&str="http://gssv.xboxlive.com/";
+const MANAGEMENT_RELYING_PARTY:&str="http://xboxlive.com";
+// 令牌剩余不到这么多秒就续期
+const TOKEN_REFRESH_MARGIN_SECONDS:i64=300;
 #[derive(Clone)]
 pub struct XboxAuth { path:PathBuf }
 // 凭据文件的互斥锁。续期和「管理页登录成功后整体替换凭据」都要拿它，
 // 避免新的凭据被一次尚未结束的续期覆盖回去
 static SESSION_LOCK:tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+// 升级前存的凭据里没有主机管理用的令牌。启动后第一次用到时补申请一次，
+// 之后管理令牌只跟着串流令牌一起续期，不会因为拿不到而每分钟去申请
+static NEEDS_MANAGEMENT_TOKEN:AtomicBool=AtomicBool::new(true);
+// 令牌离过期还有多少秒。读不出来按已过期算
+fn remaining_seconds(expires_at:&Value)->i64{
+ expires_at.as_str().and_then(|s|DateTime::parse_from_rfc3339(s).ok()).map(|t|t.timestamp()-Utc::now().timestamp()).unwrap_or(0)
+}
+// 主机管理接口（xccs）的授权头，格式见 OpenXbox/xbox-webapi-python 的 api/client.py
+fn management_header(user_hash:Option<&str>,token:Option<&str>)->Option<String>{
+ Some(format!("XBL3.0 x={};{}",user_hash?,token?))
+}
 impl XboxAuth {
  pub fn new()->Self{Self{path:std::env::var_os("XBOX_AUTH_FILE").map(PathBuf::from).unwrap_or_else(||PathBuf::from("/auth/session.json"))}}
  // 测试用：指定凭据文件的位置
@@ -27,32 +43,81 @@ impl XboxAuth {
   if !status.is_success(){return Err(XboxError::AuthError(format!("HTTP {} code={}",status,body.get("error").or_else(||body.get("XErr")).map(|x|x.to_string()).unwrap_or_else(||"unknown".into()))));}Ok(body)
  }
  async fn refresh(&self,d:&mut Value)->Result<()>{
-  let client=reqwest::Client::builder().timeout(std::time::Duration::from_secs(20)).build()?;
+  let client=reqwest::Client::builder().timeout(Duration::from_secs(20)).build()?;
+  let access=self.oauth_access_token(d,&client).await?;
+  let user=Self::user_token(&client,&access).await?;
+  let streaming=Self::xsts_token(&client,&user,STREAMING_RELYING_PARTY).await?;
+  if !streaming["DisplayClaims"]["xui"][0]["uhs"].is_string(){return Err(XboxError::AuthError("Xbox streaming response incomplete".into()));}
+  d["xsts_token"]=streaming["Token"].clone();d["expires_at"]=streaming["NotAfter"].clone();d["user_hash"]=streaming["DisplayClaims"]["xui"][0]["uhs"].clone();
+  // 主机管理接口用的是另一个令牌。拿不到也不耽误串流，只是没法按「有没有人在用主机」判断
+  match Self::xsts_token(&client,&user,MANAGEMENT_RELYING_PARTY).await{
+   Ok(management)=>{d["xbl_token"]=management["Token"].clone();d["xbl_expires_at"]=management["NotAfter"].clone();}
+   Err(e)=>{if let Some(fields)=d.as_object_mut(){fields.remove("xbl_token");fields.remove("xbl_expires_at");}crate::log!("AUTH management_token failed={e}");}
+  }
+  self.save(d)?;
+  crate::log!("AUTH refreshed=true");Ok(())
+ }
+ // 用长期令牌换一个短期的访问令牌，顺带把轮换后的长期令牌存回去
+ async fn oauth_access_token(&self,d:&mut Value,client:&reqwest::Client)->Result<String>{
   let id=d["client_id"].as_str().ok_or_else(||XboxError::AuthError("Missing OAuth client ID".into()))?.to_owned();
   let refresh=d["refresh_token"].as_str().ok_or_else(||XboxError::AuthError("Missing refresh authorization".into()))?.to_owned();
   let scope=d["scope"].as_str().unwrap_or("xboxlive.signin openid profile offline_access").to_owned();
   let r=client.post("https://login.microsoftonline.com/consumers/oauth2/v2.0/token").form(&[("client_id",id.as_str()),("grant_type","refresh_token"),("refresh_token",refresh.as_str()),("scope",scope.as_str())]).send().await?;
   let m=Self::json_response(r).await?;
   if let Some(v)=m.get("refresh_token"){d["refresh_token"]=v.clone();self.save(d)?;}
-  let access=m["access_token"].as_str().ok_or_else(||XboxError::AuthError("OAuth access response missing".into()))?;
+  m["access_token"].as_str().map(str::to_owned).ok_or_else(||XboxError::AuthError("OAuth access response missing".into()))
+ }
+ // 访问令牌换成 Xbox 的用户令牌
+ async fn user_token(client:&reqwest::Client,access:&str)->Result<String>{
   let body=json!({"Properties":{"AuthMethod":"RPS","SiteName":"user.auth.xboxlive.com","RpsTicket":format!("d={access}")},"RelyingParty":"http://auth.xboxlive.com","TokenType":"JWT"});
   let u=Self::json_response(client.post("https://user.auth.xboxlive.com/user/authenticate").header("x-xbl-contract-version","1").json(&body).send().await?).await?;
-  let token=u["Token"].as_str().ok_or_else(||XboxError::AuthError("Xbox user response missing".into()))?;
-  let body=json!({"Properties":{"SandboxId":"RETAIL","UserTokens":[token]},"RelyingParty":"http://gssv.xboxlive.com/","TokenType":"JWT"});
+  u["Token"].as_str().map(str::to_owned).ok_or_else(||XboxError::AuthError("Xbox user response missing".into()))
+ }
+ // 用户令牌按指定用途换成 XSTS 令牌。回应里有 Token、NotAfter、DisplayClaims
+ async fn xsts_token(client:&reqwest::Client,user_token:&str,relying_party:&str)->Result<Value>{
+  let body=json!({"Properties":{"SandboxId":"RETAIL","UserTokens":[user_token]},"RelyingParty":relying_party,"TokenType":"JWT"});
   let x=Self::json_response(client.post("https://xsts.auth.xboxlive.com/xsts/authorize").header("x-xbl-contract-version","1").json(&body).send().await?).await?;
-  if !x["Token"].is_string()||!x["NotAfter"].is_string()||!x["DisplayClaims"]["xui"][0]["uhs"].is_string(){return Err(XboxError::AuthError("Xbox streaming response incomplete".into()));}
-  d["xsts_token"]=x["Token"].clone();d["expires_at"]=x["NotAfter"].clone();d["user_hash"]=x["DisplayClaims"]["xui"][0]["uhs"].clone();self.save(d)?;
-  crate::log!("AUTH refreshed=true");Ok(())
+  if !x["Token"].is_string()||!x["NotAfter"].is_string(){return Err(XboxError::AuthError("Xbox authorization response incomplete".into()));}
+  Ok(x)
+ }
+ // 读出凭据，串流令牌快过期（或者没有）就续期。续期时两个令牌一起换
+ async fn fresh(&self,force_management:bool)->Result<Value>{
+  let _session=SESSION_LOCK.lock().await;let mut d=self.read()?;
+  if force_management||remaining_seconds(&d["expires_at"])<TOKEN_REFRESH_MARGIN_SECONDS||!d["xsts_token"].is_string(){self.refresh(&mut d).await?;}
+  Ok(d)
  }
  pub async fn get_auth_header(&self)->Result<String>{
-  let _session=SESSION_LOCK.lock().await;let mut d=self.read()?;
-  let remaining=d["expires_at"].as_str().and_then(|s|DateTime::parse_from_rfc3339(s).ok()).map(|t|t.timestamp()-Utc::now().timestamp()).unwrap_or(0);
-  if remaining<300||!d["xsts_token"].is_string(){self.refresh(&mut d).await?;}
+  let d=self.fresh(false).await?;
   d["xsts_token"].as_str().map(str::to_owned).ok_or_else(||XboxError::AuthError("Streaming authorization unavailable".into()))
+ }
+ // 主机管理接口（xccs）的授权头
+ pub async fn get_management_header(&self)->Result<String>{
+  let d=self.fresh(NEEDS_MANAGEMENT_TOKEN.swap(false,Ordering::Relaxed)).await?;
+  management_header(d["user_hash"].as_str(),d["xbl_token"].as_str()).ok_or_else(||XboxError::AuthError("Console management authorization unavailable".into()))
  }
  // 用登录流程拿到的新凭据整体替换凭据文件，旧的续期信息一并丢弃
  pub async fn store_session(&self,client_id:&str,refresh_token:&str,scope:&str)->Result<()>{
   let _session=SESSION_LOCK.lock().await;
   self.save(&json!({"client_id":client_id,"refresh_token":refresh_token,"scope":scope}))
+ }
+}
+
+#[cfg(test)]
+mod tests {
+ use super::*;
+
+ #[test]
+ fn management_header_follows_the_xbox_live_format(){
+  assert_eq!(management_header(Some("12345"),Some("token.abc")).as_deref(),Some("XBL3.0 x=12345;token.abc"));
+  assert!(management_header(Some("12345"),None).is_none(),"没有令牌就给不出授权头");
+  assert!(management_header(None,Some("token.abc")).is_none(),"没有用户标识就给不出授权头");
+ }
+
+ #[test]
+ fn expiry_is_the_remaining_seconds_and_unreadable_means_expired(){
+  let soon=json!({"NotAfter":(chrono::Utc::now()+chrono::Duration::seconds(120)).to_rfc3339()});
+  assert!((60..=120).contains(&remaining_seconds(&soon["NotAfter"])));
+  assert_eq!(remaining_seconds(&Value::Null),0);
+  assert_eq!(remaining_seconds(&json!("not a date")),0);
  }
 }

@@ -1,5 +1,6 @@
 // Headless LAN-only encoded-media receiver. Upstream references are pinned in UPSTREAM_COMMIT.
 use anyhow::{anyhow,bail,Context,Result};
+use chrono::{DateTime,TimeZone,Local};
 use xsx_native::log;
 use std::{collections::HashMap,net::{IpAddr,SocketAddr,UdpSocket as StdUdpSocket},os::unix::fs::DirBuilderExt,path::{Path,PathBuf},sync::Arc,time::{Duration,Instant}};
 use str0m::{Rtc,Candidate,Event,Input,Output};
@@ -138,6 +139,8 @@ fn log_inbound(seen:&mut HashMap<String,u32>,labels:&HashMap<ChannelId,&'static 
 }
 // 主机不在线（关机或待机）时结束会话的原因；这两种都转入每 60 秒查一次的「等待开机」
 fn is_console_unavailable(reason:&str)->bool{reason=="CONSOLE_OFFLINE"||reason=="CONSOLE_POWER_OFF"}
+// 主机开着、但按规则先不建会话的两种原因，同样转入每 60 秒查一次的等待
+fn is_hold(reason:&str)->bool{reason==IDLE_REASON||reason==SELF_WAKE_REASON}
 // 主机回这句话，说明它的串流服务没在运行，会话建不起来。真机上见过两次，都出现在主机半夜自己醒来之后：
 // 主机报「开着」，但服务没起来，一直到主机被重启才恢复。单独认出来有两个用处：
 // 管理页据此说明原因和处理办法；重试间隔按连续失败加长（见 retry_delay），不再每 10 秒建一次会话
@@ -145,6 +148,69 @@ const STREAM_SERVICE_DOWN_MARK:&str="Missing instance of Cloud Streaming Service
 // 写进状态文件 details.code 的值，管理页的文字表按它选说明
 const STREAM_SERVICE_DOWN_CODE:&str="CONSOLE_STREAM_SERVICE_DOWN";
 fn is_stream_service_down(reason:&str)->bool{reason.contains(STREAM_SERVICE_DOWN_MARK)}
+// 两种「主机开着但先不建会话」的原因，都写进状态文件的 details.reason，管理页按它选说明
+// 前台没有游戏或应用：主机自己醒来检查更新时就是这样，没人用就不串流
+const IDLE_REASON:&str="CONSOLE_IDLE";
+// 查不到主机的前台应用，只好按时间判断时的原因
+const SELF_WAKE_REASON:&str="CONSOLE_SELF_WAKE";
+// 兜底用的时间段：主机夜间会自己醒来检查更新（微软写的是凌晨 2 点到 6 点之间，真机上见过 04:48 到 05:38）
+const SELF_WAKE_WINDOW_START:(u32,u32)=(2,0);
+const SELF_WAKE_WINDOW_END:(u32,u32)=(6,0);
+#[derive(Debug,PartialEq)]
+enum StartDecision{Start,Hold(&'static str)}
+// 这段开机是不是按时间判成了「主机自己醒的」，判定了就一直不启动，直到主机再关机或者你动了串流开关
+#[derive(Clone, Copy)]
+struct StartGate{
+ is_manual:bool,
+ is_held:bool,
+ // 最后一次查到主机关机的时间；None 表示这段开机已经评估过
+ off_seen_at:Option<DateTime<Local>>,
+}
+impl StartGate{
+ fn at_startup()->Self{Self{is_manual:false,is_held:false,off_seen_at:Some(Local::now())}}
+}
+// 主机从关机变成开机的时刻落在 earliest 和 latest 之间（含两端）。问的是它有没有可能落在自醒时段里
+fn wake_maybe_in_self_window<T:TimeZone>(earliest:DateTime<T>,latest:DateTime<T>)->bool{
+ let (first,last)=(earliest.naive_local(),latest.naive_local());
+ let mut day=first.date();
+ loop{
+  let at=|(hour,minute)|day.and_hms_opt(hour,minute,0).expect("固定的时刻一定合法");
+  if last>=at(SELF_WAKE_WINDOW_START)&&first<at(SELF_WAKE_WINDOW_END){return true;}
+  let Some(next)=day.succ_opt()else{return false;};
+  if next>last.date(){return false;}
+  day=next;
+ }
+}
+// 主机开着的时候要不要自动建会话。你在管理页动过开关就是明确要现在开始；
+// 查得到主机状态时只看前台有没有游戏或应用；查不到（没有管理令牌、接口出错）就退回按时间段判断
+fn decide_start(gate:&StartGate,status:Option<&xsx_native::xccs::ConsoleStatus>,now:DateTime<Local>)->StartDecision{
+ if gate.is_manual{return StartDecision::Start;}
+ // 接口自己报了错的状况不可信，按查不到处理
+ match status.filter(|status|status.is_trusted()){
+  // 不在正常开机状态：待机、正在更新系统。主机夜里为更新醒来时多半就是这样
+  Some(status) if !status.is_on()=>StartDecision::Hold(SELF_WAKE_REASON),
+  Some(status) if status.is_in_use()=>StartDecision::Start,
+  Some(_)=>StartDecision::Hold(IDLE_REASON),
+  None if gate.is_held||gate.off_seen_at.is_some_and(|off|wake_maybe_in_self_window(off,now))=>StartDecision::Hold(SELF_WAKE_REASON),
+  None=>StartDecision::Start,
+ }
+}
+fn decision_label(decision:&StartDecision)->&str{
+ match decision{StartDecision::Start=>"start",StartDecision::Hold(reason)=>reason}
+}
+// 查主机状态并决定现在建不建会话。查到的值和决定都记进日志，明早可以对照主机自己醒来和你开机各是什么样
+async fn decide_with_console(gate:&StartGate,console_id:&str)->StartDecision{
+ let status=async{let header=XboxAuth::new().get_management_header().await?;xsx_native::xccs::console_status(&header,console_id).await}.await;
+ let decision=match &status{
+  Ok(status)=>decide_start(gate,Some(status),Local::now()),
+  Err(_)=>decide_start(gate,None,Local::now()),
+ };
+ match status{
+  Ok(status)=>log!("CONSOLE_USAGE xccs=ok power_state={} focus={} login_state={:?} decision={}",status.power_state.as_deref().unwrap_or("-"),status.focus_app_aumid.as_deref().unwrap_or(""),status.login_state,decision_label(&decision)),
+  Err(e)=>log!("CONSOLE_USAGE xccs=unavailable error={e} decision={}",decision_label(&decision)),
+ }
+ decision
+}
 // 主机发出 KickForServerShutdown 之后还要几分钟才真正关机，这期间它仍会接受新的串流会话，
 // 一连上就又把它拉住。所以收到这条消息后不重连，直到微软那边报告它不是「开着」为止。
 // 不设超时：主机没关完时接口会一直报「开着」，按时间放行等于又把它连上。
@@ -265,6 +331,8 @@ async fn main()->Result<()> {
  let initial=xsx_native::control::ControlState::load().context("Control state")?;
  let (control_tx,mut control)=tokio::sync::watch::channel(initial);
  let mut failures:u32=0;
+ // 主机这段开机的来历。刚启动时不知道主机之前的状态，先当作「刚刚才可能有变化」
+ let mut gate=StartGate::at_startup();
  // 接收循环自己留一份发送端：主机关机且「开机自动串流」关着时，要由它来停掉串流
  xsx_native::dashboard::start(control_tx.clone()).await?;
  loop {
@@ -280,13 +348,19 @@ async fn main()->Result<()> {
    continue;
   }
   xsx_native::health::update("connecting",serde_json::json!({"control_revision":desired.revision}))?;
-  let outcome=run_session(shutdown.clone(),control.clone(),desired.revision).await;
+  let outcome=run_session(shutdown.clone(),control.clone(),desired.revision,&gate).await;
   if *shutdown.borrow(){break;}
-  if control.borrow().revision!=desired.revision {failures=0;continue;}
+  // 你动了串流开关就是明确要现在开始，这一段开机不再拦
+  if control.borrow().revision!=desired.revision {failures=0;gate.is_manual=true;gate.is_held=false;gate.off_seen_at=None;continue;}
   // 失败原因写进状态文件，管理页据此区分「凭据失效」和「主机不在线」；截断以免异常页面撑大文件
   // 错误链要完整：anyhow 默认的 Display 只有最外层上下文（例如「session setup」），
   // 真正的 HTTP 状态码和响应体在里面一层，排查时全靠它
   let reason=outcome.as_ref().err().map(|e|format!("{e:#}")).unwrap_or_default();
+  // 记下这段开机的来历：查到主机关机就记下时间，之后它开机时据此判断是不是自己醒的；
+  // 按时间判成自己醒的就一直不启动，直到它再关机
+  if is_console_unavailable(&reason){gate.off_seen_at=Some(Local::now());gate.is_held=false;gate.is_manual=false;}
+  else if reason==SELF_WAKE_REASON{gate.is_held=true;gate.off_seen_at=None;}
+  else{gate.off_seen_at=None;}
   if reason==SHUTDOWN_REASON{
    handle_console_shutdown(control_tx.clone(),control.clone(),desired.revision,shutdown.clone()).await;continue;
   }
@@ -307,12 +381,14 @@ const HEALTH_REFRESH_INTERVAL:Duration=Duration::from_secs(20);
 // 一轮会话结束后：记下失败原因，算出等多久，写状态文件，等完。返回新的连续失败次数
 async fn schedule_retry(failures_before:u32,reason:&str,revision:u64,shutdown:tokio::sync::watch::Receiver<bool>,control:tokio::sync::watch::Receiver<xsx_native::control::ControlState>)->Result<u32>{
  let offline=is_console_unavailable(reason);
+ // 主机开着但先不建会话的那两种等待，和「主机不在线」同样处理：每 60 秒查一次，不计入连续失败
+ let waiting=offline||is_hold(reason);
  // 连续失败只数「建会话、串流」这一段的：主机不在线和会话正常结束都不算，从头再来
- let failures=if reason.is_empty()||offline{0}else{failures_before+1};
- let delay=retry_delay(failures,offline);
+ let failures=if reason.is_empty()||waiting{0}else{failures_before+1};
+ let delay=retry_delay(failures,waiting);
  if !reason.is_empty() {log!("SESSION_RETRY delay_seconds={delay} failures={failures} reason={reason}");}
  let code=if is_stream_service_down(reason){STREAM_SERVICE_DOWN_CODE}else{""};
- let state=if offline{"waiting_console"}else{"retrying"};
+ let state=if waiting{"waiting_console"}else{"retrying"};
  // 原因截断，免得异常页面撑大文件
  let details=serde_json::json!({"retry_seconds":delay,"code":code,"control_revision":revision,"reason":reason.chars().take(300).collect::<String>()});
  wait_before_retry(delay,state,details,shutdown,control).await?;
@@ -346,13 +422,14 @@ fn console_address(configured:Option<&str>,cfg:&xsx_native::xhome::StreamConfig)
  log!("CONSOLE_ADDRESS source=config configured={address}:9002 session_details={session_details}");
  Ok(Some(SocketAddr::new(address,9002)))
 }
-async fn run_session(mut shutdown:tokio::sync::watch::Receiver<bool>,control:tokio::sync::watch::Receiver<xsx_native::control::ControlState>,revision:u64)->Result<()> {
+async fn run_session(mut shutdown:tokio::sync::watch::Receiver<bool>,control:tokio::sync::watch::Receiver<xsx_native::control::ControlState>,revision:u64,gate:&StartGate)->Result<()> {
  let setup=async {
   let auth=XboxAuth::new();if !auth.load_cached_tokens().await.context("Authorization unavailable")?{bail!("AUTH_REQUIRED");}
   let mut client=XHomeClient::new(auth);client.login().await.context("xHome login")?;
   let consoles=client.get_consoles().await.context("console discovery")?;
   let configured=std::env::var("XBOX_SERVER_ID").ok();
   let console=powered_on_console(&consoles,configured.as_deref()).ok_or_else(||anyhow!("CONSOLE_OFFLINE"))?;
+  if let StartDecision::Hold(reason)=decide_with_console(gate,&console.server_id).await{bail!(reason);}
   log!("CONSOLE selected=true power_state={}",console.power_state);
   let (cfg,guard)=client.create_session(&console.server_id,Some(&console.play_path)).await.context("session setup")?;
   Ok::<_,anyhow::Error>((client,cfg,console.server_id.clone(),guard))
@@ -547,6 +624,63 @@ mod tests {
   assert!(!is_stream_service_down("session setup: Streaming error: Timeout waiting for session to be ready"));
   assert!(!is_stream_service_down("CONSOLE_OFFLINE"));
   assert!(!is_console_unavailable(real),"主机报的是开着，不能当成不在线");
+ }
+ // 构造一个本地时间；测试里两个时间都用同一个时区构造，和机器所在的时区无关
+ fn local_at(year:i32,month:u32,day:u32,hour:u32,minute:u32)->DateTime<Local>{
+  use chrono::TimeZone;
+  Local.with_ymd_and_hms(year,month,day,hour,minute,0).single().expect("固定的本地时间一定唯一")
+ }
+ fn console(power_state:&str,focus_app_aumid:&str)->xsx_native::xccs::ConsoleStatus{
+  serde_json::from_value(serde_json::json!({"powerState":power_state,"focusAppAumid":focus_app_aumid})).unwrap()
+ }
+ #[test]
+ fn only_wakes_inside_the_nightly_window_count_as_self_wake(){
+  let at=|hour,minute|local_at(2026,11,30,hour,minute);
+  // 兜底的时段是 02:00（含）到 06:00（不含）
+  assert!(wake_maybe_in_self_window(at(5,30),at(5,31)));
+  assert!(wake_maybe_in_self_window(at(1,59),at(2,0)),"跨过起点，可能落在时段里");
+  assert!(wake_maybe_in_self_window(at(5,59),at(6,0)),"跨过终点，可能落在时段里");
+  assert!(!wake_maybe_in_self_window(at(6,0),at(6,1)));
+  assert!(!wake_maybe_in_self_window(at(1,58),at(1,59)));
+  assert!(!wake_maybe_in_self_window(at(23,59),local_at(2026,12,1,0,0)),"跨过午夜也不在时段里");
+  assert!(wake_maybe_in_self_window(local_at(2026,11,29,5,0),local_at(2026,11,30,1,0)),"间隔很长时要逐天看");
+ }
+ #[test]
+ fn streaming_starts_only_while_a_game_or_app_is_in_the_foreground(){
+  let fresh=||StartGate{is_manual:false,is_held:false,off_seen_at:None};
+  let now=local_at(2026,11,30,14,0);
+  // 主机开着，前台有游戏或应用：开始
+  assert_eq!(decide_start(&fresh(),Some(&console("On","game!App")),now),StartDecision::Start);
+  // 主机开着，停在主界面：主机自己醒来检查更新时就是这样，不开始
+  assert_eq!(decide_start(&fresh(),Some(&console("On","")),now),StartDecision::Hold(IDLE_REASON));
+  assert_eq!(decide_start(&fresh(),Some(&console("On"," ")),now),StartDecision::Hold(IDLE_REASON));
+  // 主机不在正常开机状态（待机、正在更新系统）：不开始
+  assert_eq!(decide_start(&fresh(),Some(&console("SystemUpdate","game!App")),now),StartDecision::Hold(SELF_WAKE_REASON));
+  assert_eq!(decide_start(&fresh(),Some(&console("ConnectedStandby","")),now),StartDecision::Hold(SELF_WAKE_REASON));
+  // 你在管理页动过开关：明确要现在开始，不看前台
+  let manual=StartGate{is_manual:true,..fresh()};
+  assert_eq!(decide_start(&manual,Some(&console("On","")),now),StartDecision::Start);
+ }
+ #[test]
+ fn without_console_status_it_falls_back_to_the_time_of_day(){
+  let at=|hour,minute|local_at(2026,11,30,hour,minute);
+  let gate=|off:Option<DateTime<Local>>,is_held|StartGate{is_manual:false,is_held,off_seen_at:off};
+  // 凌晨自醒时段里从关机变成开机：不开始，并且之后即使过了时段也不开始
+  assert_eq!(decide_start(&gate(Some(at(5,37)),false),None,at(5,38)),StartDecision::Hold(SELF_WAKE_REASON));
+  assert_eq!(decide_start(&gate(None,true),None,at(9,0)),StartDecision::Hold(SELF_WAKE_REASON));
+  // 你按手柄开机（时段外从关机变成开机）：照常开始
+  assert_eq!(decide_start(&gate(Some(at(13,59)),false),None,at(14,0)),StartDecision::Start);
+  // 同一段开机里重连（没有关过机）：不受时段影响
+  assert_eq!(decide_start(&gate(None,false),None,at(5,50)),StartDecision::Start);
+  // 接口自己报了错的状况不可信，同样按查不到处理：白天照常开始，凌晨不开始
+  let failed:xsx_native::xccs::ConsoleStatus=serde_json::from_value(serde_json::json!({"status":{"errorCode":"CurrentConsoleNotFound"},"powerState":"On","focusAppAumid":""})).unwrap();
+  assert_eq!(decide_start(&gate(Some(at(13,59)),false),Some(&failed),at(14,0)),StartDecision::Start);
+  assert_eq!(decide_start(&gate(Some(at(5,37)),false),Some(&failed),at(5,38)),StartDecision::Hold(SELF_WAKE_REASON));
+ }
+ #[test]
+ fn both_kinds_of_hold_wait_like_an_offline_console(){
+  assert!(is_hold(IDLE_REASON)&&is_hold(SELF_WAKE_REASON));
+  assert!(!is_hold("CONSOLE_OFFLINE")&&!is_hold(""));
  }
  #[test]
  fn server_shutdown_ends_the_session_with_its_own_marker(){

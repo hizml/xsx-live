@@ -63,6 +63,8 @@ const STATE_TEXTS={
 // 「等待主机开机」时管理页怎么写：先看状态文件里记的原因，没有特别原因就用默认文案
 const WAITING_TEXTS={
  CONSOLE_SHUTTING_DOWN:{title:"state_shutting_down_title",detail:"state_shutting_down_detail"},
+ CONSOLE_IDLE:{title:"state_console_idle_title",detail:"state_console_idle_detail"},
+ CONSOLE_SELF_WAKE:{title:"state_self_wake_title",detail:"state_self_wake_detail"},
  default:{title:"state_waiting_title",detail:"state_waiting_detail"}
 };
 // 「等待重连」时按状态文件里的原因代码换说明（i18n.js 里的键）；没有专门说明的原因用默认文案
