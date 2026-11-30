@@ -55,7 +55,12 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     // 这些用例共用同一个日志句柄，必须一个跑完再跑下一个
+    // 别的模块的测试（安装播放页文件、保存开关状态）也会往这个句柄里写一行，
+    // 所以断言只看自己写的那几行在不在、顺序对不对，不要求文件里只有它们
     static SERIAL: Mutex<()> = Mutex::new(());
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
 
     fn temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("xsx-log-{tag}-{}", std::process::id()));
@@ -65,12 +70,13 @@ mod tests {
 
     #[test]
     fn lines_are_appended_to_a_world_readable_file() {
-        let _serial = SERIAL.lock().unwrap();
+        let _serial = serial();
         let dir = temp_dir("append").join("not/there/yet");
         open(&dir);
         append(b"first\n");
         append(b"second\n");
-        assert_eq!(std::fs::read_to_string(dir.join(LOG_FILE)).unwrap(), "first\nsecond\n");
+        let content = std::fs::read_to_string(dir.join(LOG_FILE)).unwrap();
+        assert!(content.find("first\n") < content.find("second\n"), "两行要按写入的顺序出现，实际内容：{content:?}");
         let mode = std::fs::metadata(dir.join(LOG_FILE)).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, LOG_FILE_MODE);
         std::fs::remove_dir_all(dir.parent().unwrap().parent().unwrap()).unwrap();
@@ -78,20 +84,20 @@ mod tests {
 
     #[test]
     fn an_oversized_log_is_rotated_before_writing() {
-        let _serial = SERIAL.lock().unwrap();
+        let _serial = serial();
         let dir = temp_dir("rotate");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join(LOG_FILE), vec![b'x'; ROTATE_BYTES as usize + 1]).unwrap();
         open(&dir);
         append(b"fresh\n");
         assert!(dir.join(PREVIOUS_LOG_FILE).exists(), "旧日志应该被转存");
-        assert_eq!(std::fs::read_to_string(dir.join(LOG_FILE)).unwrap(), "fresh\n");
+        assert!(std::fs::read_to_string(dir.join(LOG_FILE)).unwrap().starts_with("fresh\n"), "转存后新文件的第一行必须是这次写的");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn nothing_is_written_after_the_sink_is_closed() {
-        let _serial = SERIAL.lock().unwrap();
+        let _serial = serial();
         let dir = temp_dir("closed");
         *lock() = None;
         append(b"dropped\n");
