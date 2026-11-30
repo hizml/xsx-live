@@ -9,6 +9,8 @@ use std::time::Duration;
 
 const CONSOLE_STATUS_URL:&str="https://xccs.xboxlive.com/consoles";
 const PRESENCE_URL:&str="https://userpresence.xboxlive.com/users/me?level=all";
+// 在线状态明细：微软给好友列表用的接口，按账号取。Home Assistant 判断「在游戏中」用的就是它
+const PEOPLE_URL:&str="https://peoplehub.xboxlive.com/users/me/people/xuids";
 const REQUEST_TIMEOUT:Duration=Duration::from_secs(10);
 // 原样记进日志的回应最长留这么多字节，免得异常回应撑大日志
 const RAW_LOG_LIMIT:usize=3000;
@@ -53,6 +55,13 @@ fn raw_line(body:&Value)->String{
 fn error_code(body:&Value)->String{
  body.get("xerr").or_else(||body.get("errorCode")).map(|code|code.to_string()).unwrap_or_else(||"-".into())
 }
+// 这个账号的在线状态明细：每台设备上正在用的程序，带 isPrimary、isGame、state 这类字段。
+// 请求格式见 OpenXbox/xbox-webapi-python 的 provider/people（peoplehub.xboxlive.com，契约版本 7）。
+// 只要 presenceDetail 这一种装饰字段，不取昵称、头像这些资料
+pub async fn people(auth_header:&str,user_id:&str)->Result<String>{
+ let url=format!("{PEOPLE_URL}({user_id})/decoration/presenceDetail");
+ Ok(raw_line(&get_json(auth_header,url,None,"7").await?))
+}
 // 发一个 GET 并把 JSON 回应解出来。接口自己报错（非 2xx）时只带上错误码
 async fn get_json(auth_header:&str,url:String,skill_platform:Option<&str>,contract_version:&str)->Result<Value>{
  let mut request=reqwest::Client::builder().timeout(REQUEST_TIMEOUT).build()?
@@ -67,14 +76,15 @@ async fn get_json(auth_header:&str,url:String,skill_platform:Option<&str>,contra
  if !status.is_success(){return Err(XboxError::AuthError(format!("HTTP {status} code={}",error_code(&body))));}
  Ok(body)
 }
-// 查一台主机的当前状态。auth_header 用 XboxAuth::get_management_header，server_id 用主机列表里的 serverId
+// 查一台主机的当前状态。auth_header 用 XboxAuth::get_web_header，server_id 用主机列表里的 serverId
 pub async fn console_status(auth_header:&str,server_id:&str)->Result<StatusReply>{
  let body=get_json(auth_header,format!("{CONSOLE_STATUS_URL}/{server_id}"),Some("RemoteManagement"),"4").await?;
  // 回应的字段直接放在最外层
  let status=serde_json::from_value(body.clone()).map_err(|e|XboxError::StreamError(format!("Console status parse: {e}")))?;
  Ok(StatusReply{status,raw:raw_line(&body)})
 }
-// 这个账号的在线状态：在哪台设备上在线、正在用什么。auth_header 用 XboxAuth::get_presence_header
+// 这个账号的在线状态：在哪台设备上在线、正在用什么。auth_header 用 XboxAuth::get_web_auth 的 header。
+// 请求头和回应字段见微软 GDK 文档「Presence URIs」「GET (/users/me)」「PresenceRecord (JSON)」
 pub async fn presence(auth_header:&str)->Result<String>{
  Ok(raw_line(&get_json(auth_header,PRESENCE_URL.to_owned(),None,"3").await?))
 }

@@ -9,6 +9,7 @@ use str0m::media::{Direction,MediaKind};
 use str0m::net::{Protocol,Receive};
 use tokio::net::UdpSocket;
 use xsx_native::relay::{MediaRelay,Sample};
+use xsx_native::auth::WebAuth as XboxAuthWeb;
 use xsx_native::{auth::XboxAuth,xhome::XHomeClient,rtc::protocol::{self,InboundMsg}};
 // 收包任务：只管从套接字收包、塞进队列，别的不做。这样它几乎不会被阻塞，内核的接收缓冲区
 // 一直是空的，不会因为主循环处理慢而丢包。队列满了（主循环卡了很久）就丢掉新包并计数
@@ -189,10 +190,11 @@ fn decision_label(decision:&StartDecision)->&str{
 }
 // 查主机状态并决定现在建不建会话
 async fn decide_with_console(gate:&StartGate,console_id:&str)->StartDecision{
- let status=async{let header=XboxAuth::new().get_management_header().await?;xsx_native::xccs::console_status(&header,console_id).await}.await;
+ let web=XboxAuth::new().get_web_auth().await;
+ let status=async{xsx_native::xccs::console_status(&web.as_ref().map(|web|web.header.as_str()).unwrap_or(""),console_id).await}.await;
  let decision=match &status{Ok(reply)=>decide_start(gate,Some(&reply.status)),Err(_)=>decide_start(gate,None)};
  log_console_usage(&status,&decision);
- log_presence().await;
+ log_presence(web.as_ref().ok()).await;
  decision
 }
 // 查到的值、决定，以及接口的完整回应都记进日志：拿到的字段在游戏里是空的，要靠完整回应找哪个字段随「开没开游戏」变
@@ -205,10 +207,17 @@ fn log_console_usage(status:&xsx_native::error::Result<xsx_native::xccs::StatusR
   Err(e)=>log!("CONSOLE_USAGE xccs=unavailable error={e} decision={}",decision_label(decision)),
  }
 }
-// 玩家在线状态的完整回应。这个接口报的是「这个账号正在哪台设备上用什么」，是另一个判断有没有人在用的候选
-async fn log_presence(){
- let presence=async{let header=XboxAuth::new().get_presence_header().await?;xsx_native::xccs::presence(&header).await}.await;
+// 玩家在线状态的完整回应，两个来源：在线状态接口（这个账号在哪台设备上用什么）和在线状态明细接口
+// （每台设备上正在用的程序，带 isGame）。主机管理接口看不出游戏，判断有没有人在用要靠这两个
+async fn log_presence(web:Option<&XboxAuthWeb>){
+ let Some(web)=web else{return log!("PRESENCE_RAW unavailable error=web authorization unavailable");};
+ let presence=xsx_native::xccs::presence(&web.header).await;
  match presence{Ok(body)=>log!("PRESENCE_RAW {body}"),Err(e)=>log!("PRESENCE_RAW unavailable error={e}")}
+ let people=match &web.user_id{
+  Some(user_id)=>xsx_native::xccs::people(&web.header,user_id).await,
+  None=>Err(xsx_native::error::XboxError::AuthError("no user id in credentials".into())),
+ };
+ match people{Ok(body)=>log!("PEOPLE_RAW {body}"),Err(e)=>log!("PEOPLE_RAW unavailable error={e}")}
 }
 // 主机发出 KickForServerShutdown 之后还要几分钟才真正关机，这期间它仍会接受新的串流会话，
 // 一连上就又把它拉住。所以收到这条消息后不重连，直到微软那边报告它不是「开着」为止。
