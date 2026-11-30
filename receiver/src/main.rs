@@ -187,15 +187,28 @@ fn decide_start(gate:&StartGate,status:Option<&xsx_native::xccs::ConsoleStatus>)
 fn decision_label(decision:&StartDecision)->&str{
  match decision{StartDecision::Start=>"start",StartDecision::Hold(reason)=>reason}
 }
-// 查主机状态并决定现在建不建会话。查到的值和决定都记进日志
+// 查主机状态并决定现在建不建会话
 async fn decide_with_console(gate:&StartGate,console_id:&str)->StartDecision{
  let status=async{let header=XboxAuth::new().get_management_header().await?;xsx_native::xccs::console_status(&header,console_id).await}.await;
- let decision=match &status{Ok(status)=>decide_start(gate,Some(status)),Err(_)=>decide_start(gate,None)};
- match status{
-  Ok(status)=>log!("CONSOLE_USAGE xccs=ok power_state={} focus={} login_state={:?} decision={}",status.power_state.as_deref().unwrap_or("-"),status.focus_app_aumid.as_deref().unwrap_or(""),status.login_state,decision_label(&decision)),
-  Err(e)=>log!("CONSOLE_USAGE xccs=unavailable error={e} decision={}",decision_label(&decision)),
- }
+ let decision=match &status{Ok(reply)=>decide_start(gate,Some(&reply.status)),Err(_)=>decide_start(gate,None)};
+ log_console_usage(&status,&decision);
+ log_presence().await;
  decision
+}
+// 查到的值、决定，以及接口的完整回应都记进日志：拿到的字段在游戏里是空的，要靠完整回应找哪个字段随「开没开游戏」变
+fn log_console_usage(status:&xsx_native::error::Result<xsx_native::xccs::StatusReply>,decision:&StartDecision){
+ match status{
+  Ok(reply)=>{
+   log!("CONSOLE_USAGE xccs=ok power_state={} focus={} login_state={:?} decision={}",reply.status.power_state.as_deref().unwrap_or("-"),reply.status.focus_app_aumid.as_deref().unwrap_or(""),reply.status.login_state,decision_label(decision));
+   log!("CONSOLE_STATUS_RAW {}",reply.raw);
+  },
+  Err(e)=>log!("CONSOLE_USAGE xccs=unavailable error={e} decision={}",decision_label(decision)),
+ }
+}
+// 玩家在线状态的完整回应。这个接口报的是「这个账号正在哪台设备上用什么」，是另一个判断有没有人在用的候选
+async fn log_presence(){
+ let presence=async{let header=XboxAuth::new().get_presence_header().await?;xsx_native::xccs::presence(&header).await}.await;
+ match presence{Ok(body)=>log!("PRESENCE_RAW {body}"),Err(e)=>log!("PRESENCE_RAW unavailable error={e}")}
 }
 // 主机发出 KickForServerShutdown 之后还要几分钟才真正关机，这期间它仍会接受新的串流会话，
 // 一连上就又把它拉住。所以收到这条消息后不重连，直到微软那边报告它不是「开着」为止。
