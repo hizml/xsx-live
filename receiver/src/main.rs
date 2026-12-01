@@ -9,7 +9,6 @@ use str0m::media::{Direction,MediaKind};
 use str0m::net::{Protocol,Receive};
 use tokio::net::UdpSocket;
 use xsx_native::relay::{MediaRelay,Sample};
-use xsx_native::auth::WebAuth as XboxAuthWeb;
 use xsx_native::{auth::XboxAuth,xhome::XHomeClient,rtc::protocol::{self,InboundMsg}};
 // 收包任务：只管从套接字收包、塞进队列，别的不做。这样它几乎不会被阻塞，内核的接收缓冲区
 // 一直是空的，不会因为主循环处理慢而丢包。队列满了（主循环卡了很久）就丢掉新包并计数
@@ -137,8 +136,6 @@ fn log_inbound(seen:&mut HashMap<String,u32>,labels:&HashMap<ChannelId,&'static 
  let head=String::from_utf8_lossy(&bytes[..bytes.len().min(INBOUND_LOG_CHARS)]).replace(['\r','\n']," ");
  log!("DC_IN {} n={count} {head}",classify_inbound(label,bytes));
 }
-// 状态目录（数据目录里的 state），由 STATE_DIR 指定
-fn state_dir()->PathBuf{PathBuf::from(std::env::var("STATE_DIR").unwrap_or_else(|_|"/state".into()))}
 // 主机不在线（关机或待机）时结束会话的原因；这两种都转入每 60 秒查一次的「等待开机」
 fn is_console_unavailable(reason:&str)->bool{reason=="CONSOLE_OFFLINE"||reason=="CONSOLE_POWER_OFF"}
 // 主机开着、但按规则先不建会话的两种原因，同样转入每 60 秒查一次的等待
@@ -151,9 +148,9 @@ const STREAM_SERVICE_DOWN_MARK:&str="Missing instance of Cloud Streaming Service
 const STREAM_SERVICE_DOWN_CODE:&str="CONSOLE_STREAM_SERVICE_DOWN";
 fn is_stream_service_down(reason:&str)->bool{reason.contains(STREAM_SERVICE_DOWN_MARK)}
 // 两种「主机开着但先不建会话」的原因，都写进状态文件的 details.reason，管理页按它选说明
-// 前台没有游戏或应用：主机自己醒来检查更新时就是这样，没人用就不串流
+// 没人在用主机：停在主界面，或者主机夜里自己醒来、没人登录
 const IDLE_REASON:&str="CONSOLE_IDLE";
-// 读不到主机的前台应用：微软的主机管理接口没回应、自己报了错，或者主机不在正常开机的状态
+// 读不到玩家的在线状态：没有网页令牌，或者接口没回应
 const STATUS_UNKNOWN_REASON:&str="CONSOLE_STATUS_UNKNOWN";
 #[derive(Debug,PartialEq)]
 enum StartDecision{Start,Hold(&'static str)}
@@ -174,50 +171,46 @@ impl StartGate{
   if let Err(e)=result{if !matches!(e.kind(),std::io::ErrorKind::NotFound){log!("ARMED_MARKER failed={e}");}}
  }
 }
-// 要不要开始串流：只看主机前台是不是有游戏或应用，读不到就不开始，不按时间猜。
-// 开始之后一直保持，那由 StartGate 负责
-fn decide_start(gate:&StartGate,status:Option<&xsx_native::xccs::ConsoleStatus>)->StartDecision{
+// 状态目录（数据目录里的 state），由 STATE_DIR 指定
+fn state_dir()->PathBuf{PathBuf::from(std::env::var("STATE_DIR").unwrap_or_else(|_|"/state".into()))}
+// 要不要开始串流：只看玩家的在线状态里主机上有没有游戏或应用占着前台（见 presence::is_in_use），
+// 读不到就不开始。开始之后一直保持，那由 StartGate 负责
+fn decide_start(gate:&StartGate,presence:Option<&xsx_native::presence::Presence>)->StartDecision{
  if gate.is_armed{return StartDecision::Start;}
- // 接口自己报了错的状况不可信，按读不到处理
- match status.filter(|status|status.is_trusted()){
-  Some(status) if status.is_on()&&status.is_in_use()=>StartDecision::Start,
-  Some(status) if status.is_on()=>StartDecision::Hold(IDLE_REASON),
-  _=>StartDecision::Hold(STATUS_UNKNOWN_REASON),
+ match presence{
+  Some(presence) if xsx_native::presence::is_in_use(presence)=>StartDecision::Start,
+  Some(_)=>StartDecision::Hold(IDLE_REASON),
+  None=>StartDecision::Hold(STATUS_UNKNOWN_REASON),
  }
 }
 fn decision_label(decision:&StartDecision)->&str{
  match decision{StartDecision::Start=>"start",StartDecision::Hold(reason)=>reason}
 }
-// 查主机状态并决定现在建不建会话
-async fn decide_with_console(gate:&StartGate,console_id:&str)->StartDecision{
- let web=XboxAuth::new().get_web_auth().await;
- let status=async{xsx_native::xccs::console_status(&web.as_ref().map(|web|web.header.as_str()).unwrap_or(""),console_id).await}.await;
- let decision=match &status{Ok(reply)=>decide_start(gate,Some(&reply.status)),Err(_)=>decide_start(gate,None)};
- log_console_usage(&status,&decision);
- log_presence(web.as_ref().ok()).await;
+// 查玩家的在线状态并决定现在建不建会话
+async fn decide_with_presence(gate:&StartGate)->StartDecision{
+ let reply=async{let header=XboxAuth::new().get_web_header().await?;xsx_native::presence::fetch(&header).await}.await;
+ let decision=match &reply{Ok(reply)=>decide_start(gate,Some(&reply.presence)),Err(_)=>decide_start(gate,None)};
+ log_presence(&reply,&decision);
  decision
 }
-// 查到的值、决定，以及接口的完整回应都记进日志：拿到的字段在游戏里是空的，要靠完整回应找哪个字段随「开没开游戏」变
-fn log_console_usage(status:&xsx_native::error::Result<xsx_native::xccs::StatusReply>,decision:&StartDecision){
- match status{
+// 每次查询记一行摘要和决定；完整回应只在内容和上一次不同时记，免得日志里全是重复的
+fn log_presence(reply:&xsx_native::error::Result<xsx_native::presence::Reply>,decision:&StartDecision){
+ match reply{
   Ok(reply)=>{
-   log!("CONSOLE_USAGE xccs=ok power_state={} focus={} login_state={:?} decision={}",reply.status.power_state.as_deref().unwrap_or("-"),reply.status.focus_app_aumid.as_deref().unwrap_or(""),reply.status.login_state,decision_label(decision));
-   log!("CONSOLE_STATUS_RAW {}",reply.raw);
+   log!("CONSOLE_USAGE presence={} decision={}",xsx_native::presence::summary(&reply.presence),decision_label(decision));
+   if is_new_raw(&reply.raw){log!("PRESENCE_RAW {}",reply.raw);}
   },
-  Err(e)=>log!("CONSOLE_USAGE xccs=unavailable error={e} decision={}",decision_label(decision)),
+  Err(e)=>log!("CONSOLE_USAGE presence=unavailable error={e} decision={}",decision_label(decision)),
  }
 }
-// 玩家在线状态的完整回应，两个来源：在线状态接口（这个账号在哪台设备上用什么）和在线状态明细接口
-// （每台设备上正在用的程序，带 isGame）。主机管理接口看不出游戏，判断有没有人在用要靠这两个
-async fn log_presence(web:Option<&XboxAuthWeb>){
- let Some(web)=web else{return log!("PRESENCE_RAW unavailable error=web authorization unavailable");};
- let presence=xsx_native::xccs::presence(&web.header).await;
- match presence{Ok(body)=>log!("PRESENCE_RAW {body}"),Err(e)=>log!("PRESENCE_RAW unavailable error={e}")}
- let people=match &web.user_id{
-  Some(user_id)=>xsx_native::xccs::people(&web.header,user_id).await,
-  None=>Err(xsx_native::error::XboxError::AuthError("no user id in credentials".into())),
- };
- match people{Ok(body)=>log!("PEOPLE_RAW {body}"),Err(e)=>log!("PEOPLE_RAW unavailable error={e}")}
+// 上一次记进日志的在线状态完整回应
+static PRESENCE_RAW_SEEN:std::sync::Mutex<Option<String>>=std::sync::Mutex::new(None);
+// 这份回应和上一次记下的不一样就记下来并返回 true
+fn is_new_raw(raw:&str)->bool{
+ let mut seen=PRESENCE_RAW_SEEN.lock().unwrap_or_else(|poisoned|poisoned.into_inner());
+ if seen.as_deref()==Some(raw){return false;}
+ seen.replace(raw.to_owned());
+ true
 }
 // 主机发出 KickForServerShutdown 之后还要几分钟才真正关机，这期间它仍会接受新的串流会话，
 // 一连上就又把它拉住。所以收到这条消息后不重连，直到微软那边报告它不是「开着」为止。
@@ -434,7 +427,7 @@ async fn run_session(mut shutdown:tokio::sync::watch::Receiver<bool>,control:tok
   let consoles=client.get_consoles().await.context("console discovery")?;
   let configured=std::env::var("XBOX_SERVER_ID").ok();
   let console=powered_on_console(&consoles,configured.as_deref()).ok_or_else(||anyhow!("CONSOLE_OFFLINE"))?;
-  if let StartDecision::Hold(reason)=decide_with_console(gate,&console.server_id).await{bail!(reason);}
+  if let StartDecision::Hold(reason)=decide_with_presence(gate).await{bail!(reason);}
   // 放行了：这段主机开机之后就一直允许串流，退回主界面、断线重连都不再检查
   gate.set_armed(true);
   log!("CONSOLE selected=true power_state={}",console.power_state);
@@ -632,35 +625,34 @@ mod tests {
   assert!(!is_stream_service_down("CONSOLE_OFFLINE"));
   assert!(!is_console_unavailable(real),"主机报的是开着，不能当成不在线");
  }
- fn console(power_state:&str,focus_app_aumid:&str)->xsx_native::xccs::ConsoleStatus{
-  serde_json::from_value(serde_json::json!({"powerState":power_state,"focusAppAumid":focus_app_aumid})).unwrap()
- }
+ // 三份真机上的在线状态回应（2026-12-01，账号标识换成示例值）：主机夜里自己醒来、停在主界面、进了游戏
+ const PRESENCE_SELF_WAKE:&str=r#"{"lastSeen":{"deviceType":"Scarlett","titleId":"750323071","titleName":"Home"},"state":"Offline"}"#;
+ const PRESENCE_HOME:&str=r#"{"devices":[{"titles":[{"id":"750323071","name":"Home","placement":"Background","state":"Active"}],"type":"Scarlett"}],"state":"Online"}"#;
+ const PRESENCE_IN_GAME:&str=r#"{"devices":[{"titles":[{"id":"750323071","name":"Home","placement":"Background","state":"Active"},{"id":"2035456122","name":"Grand Theft Auto VI","placement":"Full","state":"Active"}],"type":"Scarlett"}],"state":"Online"}"#;
+ fn presence(text:&str)->xsx_native::presence::Presence{serde_json::from_str(text).unwrap()}
  #[test]
  fn streaming_starts_only_while_a_game_or_app_is_in_the_foreground(){
   let fresh=StartGate::detached(false);
-  // 主机开着，前台有游戏或应用：开始
-  assert_eq!(decide_start(&fresh,Some(&console("On","game!App"))),StartDecision::Start);
-  // 主机开着，停在主界面：主机自己醒来检查更新时就是这样，不开始
-  assert_eq!(decide_start(&fresh,Some(&console("On",""))),StartDecision::Hold(IDLE_REASON));
-  assert_eq!(decide_start(&fresh,Some(&console("On"," "))),StartDecision::Hold(IDLE_REASON));
+  // 主机上有游戏或应用占着前台：开始
+  assert_eq!(decide_start(&fresh,Some(&presence(PRESENCE_IN_GAME))),StartDecision::Start);
+  // 停在主界面，或者主机夜里自己醒来、没人登录：不开始
+  assert_eq!(decide_start(&fresh,Some(&presence(PRESENCE_HOME))),StartDecision::Hold(IDLE_REASON));
+  assert_eq!(decide_start(&fresh,Some(&presence(PRESENCE_SELF_WAKE))),StartDecision::Hold(IDLE_REASON));
+  // 读不到在线状态：单独一种等待，管理页要说清是读不到，而不是主界面
+  assert_eq!(decide_start(&fresh,None),StartDecision::Hold(STATUS_UNKNOWN_REASON));
  }
  #[test]
- fn unreadable_console_status_never_starts_a_stream(){
-  let fresh=StartGate::detached(false);
-  // 微软的主机管理接口没回应
-  assert_eq!(decide_start(&fresh,None),StartDecision::Hold(STATUS_UNKNOWN_REASON));
-  // 主机不在正常开机状态（待机、正在更新系统）
-  assert_eq!(decide_start(&fresh,Some(&console("SystemUpdate","game!App"))),StartDecision::Hold(STATUS_UNKNOWN_REASON));
-  assert_eq!(decide_start(&fresh,Some(&console("ConnectedStandby",""))),StartDecision::Hold(STATUS_UNKNOWN_REASON));
-  // 接口自己报了错的状况不可信
-  let failed:xsx_native::xccs::ConsoleStatus=serde_json::from_value(serde_json::json!({"status":{"errorCode":"CurrentConsoleNotFound"},"powerState":"On","focusAppAumid":"game!App"})).unwrap();
-  assert_eq!(decide_start(&fresh,Some(&failed)),StartDecision::Hold(STATUS_UNKNOWN_REASON));
+ fn the_raw_presence_is_logged_once_until_it_changes(){
+  PRESENCE_RAW_SEEN.lock().unwrap_or_else(|poisoned|poisoned.into_inner()).take();
+  assert!(is_new_raw("a")&&is_new_raw("b"),"新的内容要记");
+  assert!(!is_new_raw("b"),"和上一次一样就不记");
+  assert!(is_new_raw("a"),"变了又记");
  }
  #[test]
  fn once_a_stream_has_been_allowed_it_stays_allowed_until_the_console_turns_off(){
-  // 放行过（主机上打开过游戏或应用，或者你在管理页动过开关）：之后退回主界面也照常开始
+  // 放行过（主机上打开过游戏或应用，或者你在管理页动过开关）：之后退回主界面、读不到在线状态都照常开始
   let armed=StartGate::detached(true);
-  assert_eq!(decide_start(&armed,Some(&console("On",""))),StartDecision::Start);
+  assert_eq!(decide_start(&armed,Some(&presence(PRESENCE_HOME))),StartDecision::Start);
   assert_eq!(decide_start(&armed,None),StartDecision::Start);
  }
  #[test]

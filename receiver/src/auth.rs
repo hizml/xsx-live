@@ -3,7 +3,7 @@ use chrono::{DateTime,Utc};
 use serde_json::{Value,json};
 use std::{path::PathBuf,os::unix::fs::OpenOptionsExt,io::Write,sync::atomic::{AtomicBool,Ordering},time::Duration};
 // 向 XSTS 申请令牌时声明的用途。不同用途各发各的令牌，不能混用；续期时整张表一起换。
-// 串流那个是必需的；网页那个拿不到只记日志（见 refresh），主机状态和在线状态就都查不了。
+// 串流那个是必需的；网页那个拿不到只记日志（见 refresh），玩家的在线状态就查不了。
 // 在线状态接口用的是网页这个令牌，不是单独的一种：实测单独申请会被拒，
 // OpenXbox/xbox-webapi-python 的在线状态、好友、资料接口也都用同一个网页令牌
 #[derive(Clone, Copy)]
@@ -17,8 +17,6 @@ const STREAMING:RelyingParty=TOKENS[0];
 const TOKEN_REFRESH_MARGIN_SECONDS:i64=300;
 #[derive(Clone)]
 pub struct XboxAuth { path:PathBuf }
-// 拿去调「网页」类接口的两样东西：授权头和这个账号的 XUID
-pub struct WebAuth{pub header:String,pub user_id:Option<String>}
 // 凭据文件的互斥锁。续期和「管理页登录成功后整体替换凭据」都要拿它，
 // 避免新的凭据被一次尚未结束的续期覆盖回去
 static SESSION_LOCK:tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -29,7 +27,7 @@ static NEEDS_OPTIONAL_TOKENS:AtomicBool=AtomicBool::new(true);
 fn remaining_seconds(expires_at:&Value)->i64{
  expires_at.as_str().and_then(|s|DateTime::parse_from_rfc3339(s).ok()).map(|t|t.timestamp()-Utc::now().timestamp()).unwrap_or(0)
 }
-// 「XBL3.0」授权头，主机管理和在线状态接口都按这个格式带网页令牌。格式见 OpenXbox/xbox-webapi-python 的 api/client.py
+// 「XBL3.0」授权头，在线状态接口按这个格式带网页令牌。格式见 OpenXbox/xbox-webapi-python 的 api/client.py
 fn xbl3_header(user_hash:Option<&str>,token:Option<&str>)->Option<String>{
  Some(format!("XBL3.0 x={};{}",user_hash?,token?))
 }
@@ -63,8 +61,7 @@ impl XboxAuth {
     Ok(token) if party.is_required&&!token["DisplayClaims"]["xui"][0]["uhs"].is_string()=>return Err(XboxError::AuthError("Xbox streaming response incomplete".into())),
     Ok(token)=>{
      d[party.token_key]=token["Token"].clone();d[party.expires_key]=token["NotAfter"].clone();
-     // 串流令牌的声明里带着账号的 XUID，查在线状态明细要用
-     if party.is_required{d["user_hash"]=token["DisplayClaims"]["xui"][0]["uhs"].clone();d["user_id"]=token["DisplayClaims"]["xui"][0]["xid"].clone();}
+     if party.is_required{d["user_hash"]=token["DisplayClaims"]["xui"][0]["uhs"].clone();}
     },
     Err(e) if party.is_required=>return Err(e),
     // 可选的令牌拿不到不耽误串流，把旧的去掉，对应的功能这次就用不了
@@ -112,11 +109,8 @@ impl XboxAuth {
   let d=self.credentials(false).await?;
   d[STREAMING.token_key].as_str().map(str::to_owned).ok_or_else(||XboxError::AuthError("Streaming authorization unavailable".into()))
  }
- // 网页令牌的授权头和账号的 XUID：主机管理接口（xccs）、玩家在线状态接口、在线状态明细接口都用它
- pub async fn get_web_auth(&self)->Result<WebAuth>{
-  let d=self.optional().await?;
-  Ok(WebAuth{header:Self::xbl3(&d,&TOKENS[1],"Web")?,user_id:d["user_id"].as_str().map(str::to_owned)})
- }
+ // 网页令牌的授权头：玩家在线状态接口用它
+ pub async fn get_web_header(&self)->Result<String>{Self::xbl3(&self.optional().await?,&TOKENS[1],"Web")}
  async fn optional(&self)->Result<Value>{self.credentials(NEEDS_OPTIONAL_TOKENS.swap(false,Ordering::Relaxed)).await}
  fn xbl3(d:&Value,party:&RelyingParty,what:&str)->Result<String>{
   xbl3_header(d["user_hash"].as_str(),d[party.token_key].as_str()).ok_or_else(||XboxError::AuthError(format!("{what} authorization unavailable")))
