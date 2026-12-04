@@ -1,5 +1,6 @@
 use anyhow::{Result,bail};
-use std::{path::PathBuf,process::{Child,ChildStdin,Command,Stdio},time::Instant,fs::OpenOptions,io::Write,collections::VecDeque,os::unix::fs::OpenOptionsExt};
+use crate::recorder::{FeedError,Finished,Recording,SHUTDOWN_FINALIZE_WAIT,StartFailure,StopReason};
+use std::{path::{Path,PathBuf},process::{Child,ChildStdin,Command,Stdio},time::Instant,fs::OpenOptions,io::Write,collections::VecDeque,os::unix::fs::OpenOptionsExt};
 // 一帧音视频数据：从 WebRTC 收到的数据里取出分发用得上的部分
 #[derive(Clone,Copy)]
 pub struct Sample<'a>{pub data:&'a [u8],pub time:u64,pub is_contiguous:bool,pub is_keyframe:bool}
@@ -57,7 +58,38 @@ impl Clock{
 fn sps_sizes(current:&[u8],incoming:&[u8])->Result<((u32,u32),(u32,u32))>{Ok((dimensions(current)?,dimensions(incoming)?))}
 fn hex(bytes:&[u8])->String{bytes.iter().map(|b|format!("{b:02x}")).collect()}
 pub struct MediaRelay{
- child:Child,pipe:Option<ChildStdin>,started:Instant,video_clock:Clock,audio_clock:Clock,sps:Vec<u8>,pps:Vec<u8>,ready:bool,await_key:bool,cluster:Option<u64>,queued_audio:VecDeque<(u64,Vec<u8>)>,pub video_frames:u64,pub audio_packets:u64
+ child:Child,pipe:Option<ChildStdin>,started:Instant,video_clock:Clock,audio_clock:Clock,sps:Vec<u8>,pps:Vec<u8>,ready:bool,await_key:bool,cluster:Option<u64>,queued_audio:VecDeque<(u64,Vec<u8>)>,pub video_frames:u64,pub audio_packets:u64,tape:Tape
+}
+// Matroska 里视频轨和音频轨的编号（轨道从 1 数起）
+const VIDEO_TRACK:u8=1;
+const AUDIO_TRACK:u8=2;
+// 录像的分接口：分发给 ffmpeg 的数据从这里再抄一份给录像。录像要从视频关键帧开始录（解码得从关键帧起），
+// 所以先等下一个关键帧；Matroska 的头、簇的开头要补在它前面，它拿到的才是一份完整的流
+#[derive(Default)]
+struct Tape{recording:Option<Recording>,header:Vec<u8>,header_sent:bool,started:bool,cluster_open:bool}
+ // 抄过去的一段数据是什么：一个簇的开头，或者一块音视频
+#[derive(Clone,Copy,PartialEq)]
+enum Piece{Cluster,Block}
+// 簇的开头：簇的编号、不写长度（一直往里写）、时间基准
+fn cluster_header(base:u64)->Vec<u8>{join(&[id(0x1F43B675),vec![1,255,255,255,255,255,255,255],uint(0xE7,base)])}
+impl Tape{
+ // 录像还在进行，并且已经轮到它开始收：过了起始的那个关键帧，或者这一块就是起始的关键帧
+ fn accepts(&self,piece:Piece,starts_now:bool)->bool{self.recording.as_ref().is_some_and(Recording::is_active)&&(self.started||piece==Piece::Block&&starts_now)}
+ // 抄一份给录像。录像那边出错只是录像到此为止，分发照常进行
+ fn copy(&mut self,bytes:&[u8],piece:Piece,starts_now:bool,cluster:Option<u64>){
+  if !self.accepts(piece,starts_now){return;}
+  let result=self.deliver(bytes,piece,cluster);
+  if result==Err(FeedError::Overloaded){self.stop(StopReason::Overflow);}
+  if result.is_ok(){if piece==Piece::Cluster{self.cluster_open=true;}else{self.started=true;}}
+ }
+ fn deliver(&mut self,bytes:&[u8],piece:Piece,cluster:Option<u64>)->Result<(),FeedError>{
+  let header=&self.header;let Some(recording)=self.recording.as_mut()else{return Err(FeedError::Closed);};
+  if !self.header_sent{recording.feed(header)?;self.header_sent=true;}
+  // 录像是从一个簇的中间开始的：这个簇的开头没抄给它，按同一个时间基准先补上
+  if piece==Piece::Block&&!self.cluster_open{recording.feed(&cluster_header(cluster.unwrap_or(0)))?;self.cluster_open=true;}
+  recording.feed(bytes)
+ }
+ fn stop(&mut self,reason:StopReason)->bool{self.recording.as_mut().is_some_and(|recording|recording.stop(reason))}
 }
  // 一帧视频要不要写进输出
  #[derive(Debug,PartialEq)]
@@ -69,12 +101,15 @@ pub struct MediaRelay{
  }
 impl MediaRelay{
  pub fn new(url:&str)->Result<Self>{
+  let mut child=Command::new(crate::recorder::ffmpeg_path()).args(["-hide_banner","-nostdin","-loglevel","warning","-fflags","+genpts+discardcorrupt","-analyzeduration","1000000","-probesize","2000000","-f","matroska","-i","pipe:0","-map","0:v:0","-map","0:a:0","-c:v","copy","-c:a","aac","-ar","48000","-ac","2","-b:a","160k","-af","aresample=async=1:first_pts=0","-max_interleave_delta","1000000","-flvflags","no_duration_filesize","-f","flv","-rw_timeout","8000000"]).arg(url).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Self::ffmpeg_log()?).spawn()?;
+  let pipe=Some(child.stdin.take().expect("piped FFmpeg input"));
+  Ok(Self{child,pipe,started:Instant::now(),video_clock:Clock::default(),audio_clock:Clock::default(),sps:vec![],pps:vec![],ready:false,await_key:true,cluster:None,queued_audio:VecDeque::new(),video_frames:0,audio_packets:0,tape:Tape::default()})
+ }
+ // ffmpeg 的报错写进状态目录里的 ffmpeg.log，超过 2MB 先转存。分发和录像的 ffmpeg 共用这一份
+ fn ffmpeg_log()->Result<Stdio>{
   let dir=PathBuf::from(std::env::var("STATE_DIR").unwrap_or_else(|_|"/state".into()));std::fs::create_dir_all(&dir)?;
   let log=dir.join("ffmpeg.log");if log.metadata().map(|m|m.len()>2*1024*1024).unwrap_or(false){let _=std::fs::rename(&log,dir.join("ffmpeg.previous.log"));}
-  let err=OpenOptions::new().create(true).append(true).mode(0o600).open(log)?;
-  let mut child=Command::new("/usr/bin/ffmpeg").args(["-hide_banner","-nostdin","-loglevel","warning","-fflags","+genpts+discardcorrupt","-analyzeduration","1000000","-probesize","2000000","-f","matroska","-i","pipe:0","-map","0:v:0","-map","0:a:0","-c:v","copy","-c:a","aac","-ar","48000","-ac","2","-b:a","160k","-af","aresample=async=1:first_pts=0","-max_interleave_delta","1000000","-flvflags","no_duration_filesize","-f","flv","-rw_timeout","8000000"]).arg(url).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(err).spawn()?;
-  let pipe=Some(child.stdin.take().expect("piped FFmpeg input"));
-  Ok(Self{child,pipe,started:Instant::now(),video_clock:Clock::default(),audio_clock:Clock::default(),sps:vec![],pps:vec![],ready:false,await_key:true,cluster:None,queued_audio:VecDeque::new(),video_frames:0,audio_packets:0})
+  Ok(OpenOptions::new().create(true).append(true).mode(0o600).open(log)?.into())
  }
  fn pipe(&mut self)->&mut ChildStdin{self.pipe.as_mut().expect("ffmpeg input is open")}
  // 主机在开播一两秒后会调整一次编码参数，运行中也可能再调（例如长时间没人操作时屏幕变暗），
@@ -89,19 +124,25 @@ impl MediaRelay{
  fn header(&mut self)->Result<()>{
   let(w,h)=dimensions(&self.sps)?;
   let ebml=element(0x1A45DFA3,&join(&[uint(0x4286,1),uint(0x42F7,1),uint(0x42F2,4),uint(0x42F3,8),text(0x4282,"matroska"),uint(0x4287,4),uint(0x4285,2)]));
-  self.pipe().write_all(&ebml)?;self.pipe().write_all(&id(0x18538067))?;self.pipe().write_all(&[1,255,255,255,255,255,255,255])?;
-  self.pipe().write_all(&element(0x1549A966,&join(&[uint(0x2AD7B1,1_000_000),text(0x4D80,"xsx-native"),text(0x5741,"xsx-native") ])))?;
+  // 整份头留一份：录像开始时要先把它补给录像那一路
+  let mut header=join(&[ebml,id(0x18538067),vec![1,255,255,255,255,255,255,255],element(0x1549A966,&join(&[uint(0x2AD7B1,1_000_000),text(0x4D80,"xsx-native"),text(0x5741,"xsx-native") ]))]);
   if self.sps.len()<4{bail!("H264 configuration too short");}
   let mut avcc=vec![1,self.sps[1],self.sps[2],self.sps[3],255,225];avcc.extend_from_slice(&(self.sps.len()as u16).to_be_bytes());avcc.extend_from_slice(&self.sps);avcc.push(1);avcc.extend_from_slice(&(self.pps.len()as u16).to_be_bytes());avcc.extend_from_slice(&self.pps);
   let video=element(0xAE,&join(&[uint(0xD7,1),uint(0x73C5,1),uint(0x83,1),uint(0x9C,0),text(0x86,"V_MPEG4/ISO/AVC"),element(0x63A2,&avcc),uint(0x23E383,16_683_333),element(0xE0,&join(&[uint(0xB0,w as u64),uint(0xBA,h as u64)]))]));
   let mut opus=b"OpusHead".to_vec();opus.extend_from_slice(&[1,2]);opus.extend_from_slice(&312u16.to_le_bytes());opus.extend_from_slice(&48000u32.to_le_bytes());opus.extend_from_slice(&[0,0,0]);
   let audio=element(0xAE,&join(&[uint(0xD7,2),uint(0x73C5,2),uint(0x83,2),uint(0x9C,0),text(0x86,"A_OPUS"),element(0x63A2,&opus),uint(0x56AA,6_500_000),uint(0x56BB,80_000_000),element(0xE1,&join(&[element(0xB5,&48000f64.to_be_bytes()),uint(0x9F,2)]))]));
-  self.pipe().write_all(&element(0x1654AE6B,&join(&[video,audio])))?;self.ready=true;crate::log!("MUX_READY width={w} height={h} video_copy=true");Ok(())
+  header.extend(element(0x1654AE6B,&join(&[video,audio])));self.pipe().write_all(&header)?;self.tape.header=header;self.ready=true;crate::log!("MUX_READY width={w} height={h} video_copy=true");Ok(())
  }
  fn block(&mut self,track:u8,pts:u64,key:bool,data:&[u8])->Result<()>{
-  if self.cluster.is_none_or(|t|pts.saturating_sub(t)>=1000||pts<t.saturating_sub(30000)){let base=pts/1000*1000;self.pipe().write_all(&id(0x1F43B675))?;self.pipe().write_all(&[1,255,255,255,255,255,255,255])?;self.pipe().write_all(&uint(0xE7,base))?;self.cluster=Some(base);}
+  // 这一块视频关键帧是不是录像的起点
+  let starts_now=track==VIDEO_TRACK&&key;
+  if self.cluster.is_none_or(|t|pts.saturating_sub(t)>=1000||pts<t.saturating_sub(30000)){let base=pts/1000*1000;self.write(&cluster_header(base),Piece::Cluster,starts_now)?;self.cluster=Some(base);}
   let rel=pts as i64-self.cluster.unwrap()as i64;if !(-32768..=32767).contains(&rel){bail!("Media interleave out of range");}
-  let mut b=Vec::with_capacity(4+data.len());b.push(0x80|track);b.extend_from_slice(&(rel as i16).to_be_bytes());b.push(if key{0x80}else{0});b.extend_from_slice(data);self.pipe().write_all(&element(0xA3,&b))?;Ok(())
+  let mut b=Vec::with_capacity(4+data.len());b.push(0x80|track);b.extend_from_slice(&(rel as i16).to_be_bytes());b.push(if key{0x80}else{0});b.extend_from_slice(data);self.write(&element(0xA3,&b),Piece::Block,starts_now)?;Ok(())
+ }
+ // 写给分发的 ffmpeg，出错照旧让会话结束；在录像的话再抄一份给它
+ fn write(&mut self,bytes:&[u8],piece:Piece,starts_now:bool)->Result<()>{
+  self.pipe().write_all(bytes)?;self.tape.copy(bytes,piece,starts_now,self.cluster);Ok(())
  }
  pub fn video(&mut self,sample:Sample<'_>)->Result<()>{
   let pts=self.video_clock.timestamp(sample.time,self.started.elapsed().as_micros()as u64);let units=nals(sample.data);let key=sample.is_keyframe||units.iter().any(|n|n[0]&31==5);
@@ -112,20 +153,45 @@ impl MediaRelay{
     self.await_key=true;return Ok(());}
   }
   if self.sps.is_empty()||self.pps.is_empty(){return Ok(());}
-  if !self.ready{self.header()?;while let Some((t,b))=self.queued_audio.pop_front(){self.block(2,t,true,&b)?;}}
+  if !self.ready{self.header()?;while let Some((t,b))=self.queued_audio.pop_front(){self.block(AUDIO_TRACK,t,true,&b)?;}}
   self.await_key=false;let mut frame=Vec::with_capacity(sample.data.len());for nal in units{frame.extend_from_slice(&(nal.len()as u32).to_be_bytes());frame.extend_from_slice(nal);}
-  self.block(1,pts,key,&frame)?;self.video_frames+=1;Ok(())
+  self.block(VIDEO_TRACK,pts,key,&frame)?;self.video_frames+=1;Ok(())
  }
  pub fn audio(&mut self,sample:Sample<'_>)->Result<()>{
-  let pts=self.audio_clock.timestamp(sample.time,self.started.elapsed().as_micros()as u64);if self.ready{self.block(2,pts,true,sample.data)?;}else{if self.queued_audio.len()>=200{self.queued_audio.pop_front();}self.queued_audio.push_back((pts,sample.data.to_vec()));}
+  let pts=self.audio_clock.timestamp(sample.time,self.started.elapsed().as_micros()as u64);if self.ready{self.block(AUDIO_TRACK,pts,true,sample.data)?;}else{if self.queued_audio.len()>=200{self.queued_audio.pop_front();}self.queued_audio.push_back((pts,sample.data.to_vec()));}
   self.audio_packets+=1;Ok(())
+ }
+ // 开始录像：从下一个视频关键帧起，收到的画面另外存成 dir 里的一个文件。
+ // 画面要已经开始；上一段还没存完时先不开新的
+ pub fn start_recording(&mut self,dir:&Path)->Result<(),StartFailure>{
+  if self.tape.recording.is_some(){return Err(StartFailure::Busy);}
+  if !self.ready{return Err(StartFailure::NotReady);}
+  let log=Self::ffmpeg_log().map_err(|error|StartFailure::Failed(error.to_string()))?;
+  let recording=Recording::start(dir,log).map_err(|error|StartFailure::Failed(format!("{error:#}")))?;
+  crate::log!("RECORDING_START file={}",recording.name());
+  self.tape=Tape{recording:Some(recording),header:std::mem::take(&mut self.tape.header),..Default::default()};Ok(())
+ }
+ pub fn recording_name(&self)->Option<&str>{self.tape.recording.as_ref().map(Recording::name)}
+ pub fn is_recording(&self)->bool{self.tape.recording.as_ref().is_some_and(Recording::is_active)}
+ // 停止录像。返回之前是不是还在录
+ pub fn stop_recording(&mut self,reason:StopReason)->bool{
+  let stopped=self.tape.stop(reason);
+  if stopped{crate::log!("RECORDING_STOP file={} reason={}",self.recording_name().unwrap_or("?"),reason.label());}
+  stopped
+ }
+ // 录像存好（或者没存成）之后取一次结果，还没结束返回 None
+ pub fn recording_event(&mut self)->Option<Finished>{self.tape.recording.as_mut()?.poll()}
+ // 会话要结束了：录像也结束，等它把文件写完，最多等几秒
+ fn finish_recording(&mut self){
+  self.stop_recording(StopReason::SessionEnded);
+  if let Some(recording)=self.tape.recording.as_mut(){recording.wait(SHUTDOWN_FINALIZE_WAIT);}
  }
  pub fn tick(&mut self)->Result<()>{if let Some(status)=self.child.try_wait()?{bail!("FFmpeg relay exited: {status}");}Ok(())}
  // 正常收尾：关掉输入，让 ffmpeg 把手里的数据写完再退出。测试用它拿到完整的输出文件
  #[cfg(test)]
  fn finish(&mut self){if let Some(pipe)=self.pipe.as_mut(){let _=pipe.flush();}self.pipe=None;let _=self.child.wait();}
 }
-impl Drop for MediaRelay{fn drop(&mut self){if let Some(pipe)=self.pipe.as_mut(){let _=pipe.flush();}let _=self.child.kill();let _=self.child.wait();}}
+impl Drop for MediaRelay{fn drop(&mut self){self.finish_recording();if let Some(pipe)=self.pipe.as_mut(){let _=pipe.flush();}let _=self.child.kill();let _=self.child.wait();}}
 
 #[cfg(test)]
 mod tests {
@@ -202,7 +268,7 @@ mod tests {
  // 用 x264 编一段每帧都带 AUD 的测试视频，加了噪点让码率不至于太低。
  // 带色彩描述时 SPS 里会多出 VUI，得到尺寸相同但内容不同的 SPS
  fn encode(size:&str,color:bool)->Vec<u8>{
-  let mut cmd=Command::new("/usr/bin/ffmpeg");
+  let mut cmd=Command::new(crate::recorder::ffmpeg_path());
   cmd.args(["-v","error","-f","lavfi","-i",&format!("testsrc=size={size}:rate=30"),"-frames:v","600","-vf","noise=alls=12:allf=t","-pix_fmt","yuv420p","-c:v","libx264","-profile:v","baseline","-x264-params","aud=1:keyint=30:scenecut=0:bframes=0","-f","h264"]);
   if color{cmd.args(["-color_primaries","bt709","-color_trc","bt709","-colorspace","bt709"]);}
   cmd.arg("-").stdout(Stdio::piped()).stderr(Stdio::null());
@@ -221,7 +287,7 @@ mod tests {
  fn has_idr(frame:&[u8])->bool{nals(frame).iter().any(|n|n[0]&31==5)}
  // 数一数输出文件里某一路流实际能解码出多少帧
  fn count_decoded(out:&std::path::Path,stream:&str)->usize{
-  let probe=Command::new("/usr/bin/ffprobe").args(["-v","error","-count_frames","-select_streams",stream,"-show_entries","stream=nb_read_frames","-of","csv=p=0"]).arg(out).output().expect("运行 ffprobe");
+  let probe=Command::new(crate::recorder::ffprobe_path()).args(["-v","error","-count_frames","-select_streams",stream,"-show_entries","stream=nb_read_frames","-of","csv=p=0"]).arg(out).output().expect("运行 ffprobe");
   String::from_utf8_lossy(&probe.stdout).trim().trim_matches('"').parse().unwrap_or(0)
  }
  // 跑一遍完整的分发链路，再数输出里能解码出多少帧。日志文本只带在结果里帮助排查，不拿它判断成败：
@@ -281,5 +347,82 @@ mod tests {
   assert_eq!(frame_decision(false,true,true),WaitForKey,"等待期间又来一个残缺的关键帧，继续等");
   assert_eq!(frame_decision(true,true,true),Write,"完整的关键帧到了才恢复");
   assert_eq!(frame_decision(true,false,false),Write,"正常时完整的关键帧和普通帧都写");
+ }
+ // 录像的分接口：没在录的时候什么都不抄，停也不算停
+ #[test]
+ fn an_idle_tape_copies_nothing(){
+  let mut tape=Tape::default();
+  tape.copy(b"x",Piece::Block,true,None);
+  assert!(!tape.started&&!tape.header_sent&&!tape.cluster_open);
+  assert!(!tape.stop(StopReason::User));
+ }
+ // 把一帧视频和一个音频包按时间戳喂给分发链路
+ fn feed(relay:&mut MediaRelay,frame:&[u8],tone:&[u8],time:u64){
+  relay.audio(Sample{data:tone,time,is_contiguous:true,is_keyframe:false}).unwrap();
+  relay.video(Sample{data:frame,time,is_contiguous:true,is_keyframe:has_idr(frame)}).unwrap();
+  relay.tick().expect("ffmpeg 不应退出");
+ }
+ // 等录像收尾并取回结果。正常不到一秒；超过一分钟就是卡住了
+ fn recorded(relay:&mut MediaRelay)->Finished{
+  let deadline=Instant::now()+std::time::Duration::from_secs(60);
+  loop{
+   if let Some(finished)=relay.recording_event(){return finished;}
+   assert!(Instant::now()<deadline,"录像没有收尾");
+   std::thread::sleep(std::time::Duration::from_millis(50));
+  }
+ }
+ // 录像从下一个视频关键帧开始（那正是一个簇的中间，簇的开头要补给它），停止后是一份能完整解码的 MP4；
+ // 录制中它叫 .part。分发那一路不受影响，帧数和没录像时一样
+ #[test] #[ignore="需要系统里有 ffmpeg"]
+ fn recording_starts_at_the_next_keyframe_and_is_saved_as_mp4(){
+  let _env=ENV_LOCK.lock().unwrap();
+  let dir=std::env::temp_dir().join(format!("xsx-relay-tape-{}",std::process::id()));
+  let _=std::fs::remove_dir_all(&dir);let tapes=dir.join("recordings");std::fs::create_dir_all(&dir).unwrap();
+  unsafe{std::env::set_var("STATE_DIR",&dir);}
+  let out=dir.join("out.flv");
+  let mut relay=MediaRelay::new(out.to_str().unwrap()).unwrap();
+  assert_eq!(relay.start_recording(&tapes),Err(StartFailure::NotReady),"画面还没开始时录不了");
+  let video=frames(&encode("320x180",false));let tone=hex_bytes(TONE_PACKET_HEX);let mut time=0u64;
+  for (index,frame) in video.iter().enumerate(){
+   // 每 30 帧一个关键帧，第 300 帧正是关键帧：在这一帧之前点开始，录像从它起
+   if index==300{
+    relay.start_recording(&tapes).unwrap();assert!(relay.is_recording());
+    assert_eq!(relay.start_recording(&tapes),Err(StartFailure::Busy),"已经在录时不重复开始");
+   }
+   feed(&mut relay,frame,&tone,time);time+=33_333;
+  }
+  let name=relay.recording_name().unwrap().to_owned();
+  assert!(crate::recorder::is_recording_name(&name),"{name}");
+  assert!(relay.stop_recording(StopReason::User));
+  let finished=recorded(&mut relay);
+  assert_eq!(finished.error,None);assert_eq!(finished.name,name);assert!(!relay.is_recording());
+  let saved=tapes.join(&name);
+  assert!(saved.exists(),"录像文件应该在 {saved:?}");assert!(!tapes.join(format!("{name}.part")).exists(),"存好以后不再叫 .part");
+  assert_eq!(count_decoded(&saved,"v:0"),300,"录像里应当是第 300 帧起的 300 帧");
+  assert!(count_decoded(&saved,"a:0")>=300,"录像里的音频太少");
+  let written=relay.video_frames as usize;relay.finish();
+  assert_eq!(count_decoded(&out,"v:0"),written,"分发那一路的帧数不该受录像影响");
+  let _=std::fs::remove_dir_all(&dir);
+ }
+ // 会话结束时录像跟着结束，不用点停止：丢下分发链路时文件也要是完整的
+ #[test] #[ignore="需要系统里有 ffmpeg"]
+ fn ending_the_session_saves_an_active_recording(){
+  let _env=ENV_LOCK.lock().unwrap();
+  let dir=std::env::temp_dir().join(format!("xsx-relay-tape-end-{}",std::process::id()));
+  let _=std::fs::remove_dir_all(&dir);let tapes=dir.join("recordings");std::fs::create_dir_all(&dir).unwrap();
+  unsafe{std::env::set_var("STATE_DIR",&dir);}
+  let out=dir.join("out.flv");
+  let mut relay=MediaRelay::new(out.to_str().unwrap()).unwrap();
+  let video=frames(&encode("320x180",false));let tone=hex_bytes(TONE_PACKET_HEX);let mut time=0u64;
+  for (index,frame) in video.iter().enumerate(){
+   if index==300{relay.start_recording(&tapes).unwrap();}
+   if index==400{break;}
+   feed(&mut relay,frame,&tone,time);time+=33_333;
+  }
+  drop(relay);
+  let saved=crate::recorder::list(&tapes);
+  assert_eq!(saved.len(),1,"丢下分发链路时录像应该已经收尾：{saved:?}");
+  assert_eq!(count_decoded(&tapes.join(&saved[0].name),"v:0"),100);
+  let _=std::fs::remove_dir_all(&dir);
  }
 }

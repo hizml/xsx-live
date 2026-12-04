@@ -111,12 +111,14 @@ services:
       # TODO（建议填写）：改成 Xbox 主机的局域网 IP，接收端只和这个地址收发音视频。
       # 也可以不填：不填时接收端直接采用微软推来的主机候选地址；连不上再填回来
       XBOX_IP: "192.168.1.180"
-      # 数据目录只挂这一处，下面三项都指向它里面的子目录，启动时自动建好
+      # 数据目录只挂这一处，下面四项都指向它里面的子目录，接收端自己会建好
       XBOX_AUTH_FILE: /files/auth/session.json
       # 运行状态目录：串流开关、当前状态和日志都写在这里
       STATE_DIR: /files/state
       # 播放页的输出目录，启动时写入。上面分发服务挂载的就是它
       WWW_DIR: /files/www
+      # 录像的保存目录，第一段录像开始时自动建好
+      RECORDING_DIR: /files/recordings
       # 管理页的监听地址：监听在本机所有地址上，用 NAS 的任何一个 IP 都能打开管理页；用域名访问不了。
       # 换端口就改这里，例如 0.0.0.0:9000
       DASHBOARD_BIND: "0.0.0.0:31099"
@@ -142,7 +144,7 @@ services:
       # XBOX_CLIENT_ID: "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
       # AUTH_REDIRECT_URI: "https://example.com/xsx/auth/callback"
     volumes:
-      # 数据目录：凭据、状态、播放页都在这里。接收端的日志也写进其中的 state/receiver.log，
+      # 数据目录：凭据、状态、播放页、录像都在这里。接收端的日志也写进其中的 state/receiver.log，
       # 在 File Station 里就能直接看。
       # 数据目录是项目文件夹下的 xsx-files（在 Container Manager 新建项目时选的那个文件夹）
       - ./xsx-files:/files

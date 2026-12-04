@@ -26,5 +26,5 @@ LABEL org.opencontainers.image.title="xsx-live-receiver" \
       org.opencontainers.image.source=$SOURCE \
       org.opencontainers.image.version=$VERSION \
       org.opencontainers.image.revision=$REVISION
-ENV XBOX_AUTH_FILE=/files/auth/session.json STATE_DIR=/files/state WWW_DIR=/files/www
+ENV XBOX_AUTH_FILE=/files/auth/session.json STATE_DIR=/files/state WWW_DIR=/files/www RECORDING_DIR=/files/recordings
 ENTRYPOINT ["/usr/local/bin/xsx-native"]

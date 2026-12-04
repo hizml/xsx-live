@@ -4,6 +4,7 @@ pub mod xhome;
 pub mod presence;
 pub mod rtc { pub mod protocol; pub mod input; }
 pub mod relay;
+pub mod recorder;
 pub mod health;
 pub mod control;
 pub mod dashboard;

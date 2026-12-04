@@ -25,3 +25,13 @@
 .lang-switch{display:flex;border:1px solid #2a3a51;border-radius:20px;overflow:hidden}
 .lang-switch button{padding:5px 11px;border:0;background:transparent;color:#a5b8d1;font-size:12px;line-height:1.5}
 .lang-switch button[aria-pressed=true]{background:#213653;color:#fff}
+
+/* 录像列表：每行是时间、时长、大小，右边是下载和删除 */
+.record-list{list-style:none;margin:18px 0 0;padding:0}
+.record-list li{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 0;border-bottom:1px solid #26364d}
+.record-list li:last-child{border-bottom:0;padding-bottom:0}
+.record-info{font-size:13px;color:#c9d7ec;min-width:0;overflow-wrap:anywhere}
+.record-actions-row{display:flex;gap:10px;flex:none}
+.record-actions-row .small-button{display:inline-flex;align-items:center;min-height:40px;padding:8px 13px;font-size:13px;text-decoration:none}
+.record-delete{color:#f5afb4;background:#302231;border-color:#654151}
+@media(max-width:760px){.record-list li{align-items:flex-start;flex-direction:column;gap:8px}}

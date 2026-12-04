@@ -2,6 +2,8 @@
 const byId=id=>document.getElementById(id);
 let data=null,csrf="",busy=false,previous=null,measuredFps=null,preview=null,toastTimer=null;
 const actionButtons=[...document.querySelectorAll("[data-action]")];
+// 录像：状态随状态接口的 recording 每 2 秒来一次，录像列表单独取。recordings 是 null 表示列表还没取到
+let recordings=null,recordPhase=null,recordListLoading=false,recordControls={canStart:false,recording:false};
 
 // 语言：网址里的 ?lang= 最优先（并且记下来），其次是上次在这个浏览器里选的，最后看浏览器自己的语言
 const LANG_KEY="xsx-lang";
@@ -43,6 +45,8 @@ function applyLanguage(){
  for(const button of document.querySelectorAll("[data-lang]"))button.setAttribute("aria-pressed",String(button.dataset.lang===lang));
  byId("previewToggle").textContent=preview?t("preview_close"):t("preview_open");
  if(preview)preview.title=t("preview_frame_title");
+ // 换了语言，录像列表里下载、删除这些按钮上的文字也要跟着换
+ if(recordings)renderRecordList();
  if(data){render(data);return;}
  byId("lastSync").textContent=t("sync_connecting");
  byId("accountState").textContent=t("account_checking");
@@ -50,7 +54,7 @@ function applyLanguage(){
 }
 function toast(message){byId("toast").textContent=message;byId("toast").hidden=false;clearTimeout(toastTimer);toastTimer=setTimeout(()=>byId("toast").hidden=true,2800);}
 function duration(seconds){seconds=Math.max(0,Math.floor(seconds||0));const h=Math.floor(seconds/3600),m=Math.floor(seconds%3600/60),s=seconds%60;return h?[h,m,s].map(x=>String(x).padStart(2,"0")).join(":"):[m,s].map(x=>String(x).padStart(2,"0")).join(":");}
-function buttons(){const enabled=Boolean(data?.control?.enabled);byId("start").disabled=busy||!csrf||enabled;byId("stop").disabled=busy||!csrf||!enabled;byId("restart").disabled=busy||!csrf;byId("autoStart").disabled=busy||!csrf;}
+function buttons(){const enabled=Boolean(data?.control?.enabled);byId("start").disabled=busy||!csrf||enabled;byId("stop").disabled=busy||!csrf||!enabled;byId("restart").disabled=busy||!csrf;byId("autoStart").disabled=busy||!csrf;byId("recordStart").disabled=busy||!csrf||!recordControls.canStart;byId("recordStop").disabled=busy||!csrf||!recordControls.recording;}
 // 接收端的各种情况对应管理页的标题和说明（i18n.js 里的键）；tone 是状态灯的颜色，不写就是 pending
 const STATE_TEXTS={
  paused:{title:"state_paused_title",detail:"state_paused_detail",tone:"idle"},
@@ -114,6 +118,7 @@ function render(value){
  const isStreaming=receiver.state==="streaming"&&control.enabled&&details.control_revision===control.revision&&age<35;
  renderStats(isStreaming,details,media,control);
  renderLinks(value);
+ renderRecord(value,isStreaming);
  byId("autoStart").checked=Boolean(control.auto_start);
  renderAccount(value);
  buttons();
@@ -161,6 +166,64 @@ byId("previewToggle").addEventListener("click",()=>{
  if(preview){preview.remove();preview=null;byId("previewPlaceholder").hidden=false;byId("previewToggle").textContent=t("preview_open");return;}
  if(!data?.links?.preview){toast(t("preview_missing"));return;}
  preview=document.createElement("iframe");preview.title=t("preview_frame_title");preview.allow="autoplay; fullscreen";preview.src=withLanguage(data.links.preview);byId("previewPlaceholder").hidden=true;byId("previewArea").append(preview);byId("previewToggle").textContent=t("preview_close");
+});
+// 录像的状态有三种：idle（没在录）、recording（录制中）、saving（停止了，正在存文件）。
+// 一段录完（状态从录制或保存回到 idle）时把列表作废，下一次刷新重新取，新文件才会列出来
+function renderRecord(value,isStreaming){
+ const recording=value.recording;
+ byId("recordCard").hidden=!recording;
+ if(!recording){recordControls={canStart:false,recording:false};return;}
+ const isRecording=recording.phase==="recording",elapsed=Math.max(0,(value.now||0)-(recording.started_at||value.now||0));
+ byId("recordState").textContent=isRecording?t("record_state_recording",{time:duration(elapsed)}):recording.phase==="saving"?t("record_state_saving"):isStreaming?t("record_state_idle"):t("record_state_unavailable");
+ byId("recordTag").textContent=isRecording?t("record_tag_recording"):recording.phase==="saving"?t("record_tag_saving"):t("record_tag_idle");
+ // 录像中途出过的错（没录完就停了、文件没存成）留到下一段开始前，按代码翻译成当前语言
+ const error=recording.error?describe(recording.error.code,recording.error.name,""):"";
+ byId("recordError").hidden=!error;byId("recordError").textContent=error;
+ recordControls={canStart:isStreaming&&recording.phase==="idle",recording:isRecording};
+ if(recordPhase&&recordPhase!=="idle"&&recording.phase==="idle")recordings=null;
+ if(recordings===null)loadRecordings();
+ recordPhase=recording.phase;
+}
+async function loadRecordings(){
+ if(recordListLoading)return;recordListLoading=true;
+ try{recordings=(await request("/api/recordings")).recordings||[];}catch(e){recordings=null;}
+ recordListLoading=false;renderRecordList();
+}
+function fileSize(bytes){const units=["B","KB","MB","GB"];let value=Number(bytes)||0,unit=0;while(value>=1024&&unit<units.length-1){value/=1024;unit++;}return(unit<2?Math.round(value):value.toFixed(1))+" "+units[unit];}
+// 录像列表：每行是时间、时长、大小，右边是下载和删除
+function renderRecordList(){
+ const list=byId("recordList");list.replaceChildren();
+ byId("recordEmpty").hidden=!recordings||recordings.length>0;
+ for(const item of recordings||[])list.append(recordingRow(item));
+}
+function recordingRow(item){
+ const row=document.createElement("li"),text=document.createElement("span"),actions=document.createElement("span");
+ const seconds=item.started_at&&item.ended_at?item.ended_at-item.started_at:0;
+ text.className="record-info";
+ text.textContent=(item.started_at?new Date(item.started_at*1000).toLocaleString(lang==="zh"?"zh-CN":"en-GB",{hour12:false}):item.name)+(seconds?" · "+duration(seconds):"")+" · "+fileSize(item.bytes);
+ // 下载走浏览器的普通链接：文件可能有几个 GB，不经过脚本，也不会整个读进内存
+ const link=document.createElement("a");link.className="small-button";link.href="/recordings/"+encodeURIComponent(item.name);link.download=item.name;link.textContent=t("record_download");
+ const remove=document.createElement("button");remove.className="small-button record-delete";remove.type="button";remove.textContent=t("record_delete");remove.dataset.name=item.name;remove.disabled=busy||!csrf;
+ actions.className="record-actions-row";actions.append(link,remove);
+ row.append(text,actions);return row;
+}
+async function setRecording(enabled){
+ const token=csrf;if(busy||!token)return;busy=true;buttons();
+ try{
+  await request("/api/record",{method:"POST",headers:{"Content-Type":"application/json","X-XSX-Token":token},body:JSON.stringify({enabled})});
+  toast(t(enabled?"toast_record_started":"toast_record_stopping"));
+ }catch(e){toast(failureText(e,t("record_failed")));}
+ finally{busy=false;await refresh();}
+}
+byId("recordStart").addEventListener("click",()=>setRecording(true));
+byId("recordStop").addEventListener("click",()=>setRecording(false));
+byId("recordList").addEventListener("click",async event=>{
+ const name=event.target.closest(".record-delete")?.dataset.name;
+ if(!name||busy||!csrf||!confirm(t("record_delete_confirm")))return;busy=true;buttons();
+ try{
+  await request("/api/recordings/delete",{method:"POST",headers:{"Content-Type":"application/json","X-XSX-Token":csrf},body:JSON.stringify({name})});
+ }catch(e){toast(failureText(e,t("record_failed")));}
+ finally{busy=false;recordings=null;await refresh();}
 });
 let loginUrl="",loginBusy=false,loginWasPending=false;
 const LOGIN_HINTS={loopback:"login_hint_loopback",callback:"login_hint_callback"};

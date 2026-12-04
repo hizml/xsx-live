@@ -19,6 +19,7 @@
 * **🚀 Zero video transcoding (stream copy)**: the H.264 video frames from the Xbox are remuxed as is, without decoding or re-encoding. **No quality loss and no GPU needed.** Only the audio is converted from Opus to AAC.
 * **⚡ Lightweight**: the receiver is written in Rust (on the `str0m` WebRTC stack) and the media server is SRS 5. About 10 MB of memory at idle. While streaming, the load depends on the machine. The reference figures given by the original project are about 40 MB of memory and 15% of one CPU core.
 * **🎛️ Web dashboard**: start and stop streaming, reconnect, live frame rate and bitrate, muted preview. Address in the example configurations: `http://<YOUR_HOST_IP>:31099/`.
+* **🎥 Record while streaming**: while streaming, tap once to start and once to stop in the dashboard. The console's original picture (2560×1440, 60 fps) is saved as an MP4 with the video not re-encoded; download it from the dashboard and post it anywhere.
 * **🎬 Several ways to pull the stream**: HTTP-FLV, RTMP, and a browser player page with a bundled `mpegts.js`.
 * **🔒 Audio and video stay on the LAN**: only sign-in, session setup and heartbeats use the Internet. Audio and video travel directly between the console and the receiver, with no public relay.
 * **🎮 Leaves the controller alone**: the receiver sends no gamepad data in normal operation, so the physical controller is unaffected. It only registers a virtual gamepad once when connecting, and nudges the stick when there has been no input for a long time and the console is about to end the session.
@@ -41,6 +42,7 @@ The following terms are used throughout this document:
 | Media server | The service that takes the published stream and offers it to streaming software and the player page. It uses SRS |
 | Dashboard | The web page for starting and stopping streaming, signing in and checking the status. Address in the example configurations: `http://<YOUR_HOST_IP>:31099/` |
 | Player page | The web page for watching the picture in a browser. Address in the example configurations: `http://<YOUR_HOST_IP>:31888/xsx/index.html` |
+| Recording | While streaming, the received picture and sound are saved to one MP4 file in the data directory. Started and stopped from the dashboard; the clip ends and is saved when the stream drops or the console shuts down |
 | Publish / pull | Publishing is sending out an audio and video stream. Pulling is receiving it. The receiver publishes. Streaming software and the player page pull |
 | RTMP / HTTP-FLV | Two streaming transport protocols. Streaming software usually supports at least one of them |
 | Transcoding / remuxing | Transcoding encodes the picture again. It costs CPU and can lose quality. Remuxing only changes the container format and does not encode again |
@@ -72,6 +74,8 @@ flowchart LR
             R[xsx-receiver<br/>receiver + dashboard :31099]
             F[ffmpeg<br/>video passthrough, audio to AAC]
             S[xsx-media (SRS 5)<br/>RTMP :31935, HTTP-FLV :31888]
+            F2[ffmpeg (while recording)<br/>video passthrough, audio to AAC, saved as MP4]
+            D[(Recordings in the data directory<br/>recordings/*.mp4)]
         end
         C[OBS / Live Companion / browser player]
     end
@@ -80,6 +84,8 @@ flowchart LR
     R <-->|UDP / SRTP, media stays on the LAN| X
     R -->|Matroska through a pipe| F
     F -->|RTMP publish| S
+    R -.->|while recording: the same data again| F2
+    F2 --> D
     S --> C
 ```
 
@@ -111,6 +117,7 @@ The key points:
 
 * **Little goes over the Internet**: only sign-in, session setup, a read-only presence check once a minute while waiting for the console (a summary goes to `receiver.log`, the full reply whenever it changes; it contains the account id and the names of the titles in use), and small heartbeats while streaming (keeping the session alive, checking the console's power state). The dashboard signs in to the Microsoft account with OAuth authorization code and PKCE, with the password entered only on Microsoft's page. The long-lived credentials are stored in `xsx-files/auth/session.json` and renewed by the receiver. Sessions are set up through the Xbox remote play API (xHome): the receiver creates the session through it and exchanges the WebRTC connection parameters (ICE and SDP, the addresses and parameters needed to connect directly) with the console. Once the connection is up, picture and sound travel directly between the console and the receiver on the LAN, with no public relay. That keeps latency low and uses no Internet bandwidth.
 * **Video is not transcoded**: the receiver wraps the incoming H.264 frames into Matroska and hands them to ffmpeg, which writes them into RTMP with `-c:v copy`, without decoding or re-encoding, so no graphics card is needed. Only the audio is converted from Opus to AAC, because streaming software generally accepts AAC only.
+* **Recording**: while recording, the receiver copies the same data it hands to ffmpeg to a second ffmpeg, which saves it as an MP4 (video copied as is, audio converted to AAC). Recording starts from the first video keyframe after you tap "Start recording", so any player or video editor can open it, and the clip ends when the streaming session ends. Disk writes run on their own thread and never slow down the live stream.
 * **The controller is left alone**: the receiver sends no gamepad data. It only acts in two situations: it "says hello" right after connecting, so the session is not ended for having no client, and it nudges the left stick when nobody has touched the controller for about 10 minutes and the console is about to end the session. Details below under "Controller and keep-alive".
 * **Streaming stops by itself when the console shuts down**: the console tells the receiver, the receiver ends the session and waits for the console to power off, without reconnecting to it. Whether streaming starts again on the next power-on is decided by the "Start streaming when the console turns on" switch in the dashboard.
 * **Distribution**: SRS serves the published stream in three ways at once (HTTP-FLV, RTMP and the browser player page), so streaming software and browsers can each pick one.
@@ -123,7 +130,8 @@ The receiver is split into modules by responsibility (`receiver/src/`):
 | `auth.rs`, `login.rs` | Storing and renewing credentials; signing in from the dashboard |
 | `xhome.rs` | Calls to the remote play API: sign in, find the console, create the session, exchange connection parameters, keep-alive |
 | `rtc/` | Control messages on the WebRTC data channel, and encoding of gamepad input |
-| `relay.rs` | Wraps audio and video into Matroska for ffmpeg |
+| `relay.rs` | Wraps audio and video into Matroska for ffmpeg; while recording, copies the same data to the recording |
+| `recorder.rs` | Recording files, the process and the disk writer thread; listing and deleting recordings |
 | `dashboard.rs` | Dashboard and API, including the origin check |
 | `control.rs` | Saving the streaming switch and "start on power-on" |
 | `health.rs`, `logging.rs`, `assets.rs` | Status file, log file, installing the player page files |
@@ -223,7 +231,7 @@ The repository has a GitHub Actions workflow (`.github/workflows/build.yml`). Pu
 * A compressed image archive `xsx-live-receiver-<version>.tar.gz` (attached to the Release for a tag, a build artifact for a manual run). Decompress it before importing.
 * The media server image: the official SRS image copied to `ghcr.io/hizml/xsx-live-media:5` by pinned digest (the official one is on Docker Hub, often unreachable in mainland China).
 
-Build status and the artifacts of each run are on the [Actions](../../actions/workflows/build.yml) page. Tests run first: the unit tests and two end-to-end tests with a real ffmpeg must pass before the image is built. A tag that does not match the version in `receiver/Cargo.toml` fails immediately.
+Build status and the artifacts of each run are on the [Actions](../../actions/workflows/build.yml) page. Tests run first: the unit tests and five end-to-end tests with a real ffmpeg must pass before the image is built. A tag that does not match the version in `receiver/Cargo.toml` fails immediately.
 
 ## 🏷 Version numbers
 
@@ -253,6 +261,7 @@ Open the dashboard in a browser:
 * **Reconnect XSX**: restart the session quickly, without restarting the whole service.
 * **Live monitoring**: resolution (up to 2560×1440), frame rate, bitrate and streaming time.
 * **Preview**: open a low-latency muted preview on demand.
+* **Recording**: while streaming, tap "Start recording" and later "Stop recording"; that part of the picture is saved as one MP4 file. The video is the console's original picture (2560×1440, 60 fps, not re-encoded, about 200 MB per minute) and the audio is AAC. Files go to `recordings/` in the data directory, named by start time. The recording list in the dashboard can download them to a phone or computer, or delete them. When the stream drops or the console shuts down, the recording ends by itself and is saved up to that moment. Recording is available only while streaming.
 * **Xbox account**: sign in to the Microsoft account. Signing in is not allowed while valid credentials exist, so other devices on the LAN cannot replace them.
 * **Start streaming when the console turns on**: streaming stops when the console shuts down. When this is on, streaming starts by itself once the console is on and a game or app is open in the foreground, so the console is not streamed when it wakes up by itself at night to check for updates; once started it keeps going until the console shuts down. When off, tap **Start streaming** yourself.
 * **Language**: switch between "中文" and "EN" at the top right of the page. See "Languages" below.
@@ -304,6 +313,7 @@ Usually only the entry marked ★ needs changing. Everything else has a working 
 | `XBOX_AUTH_FILE` | `/files/auth/session.json` | Credential file inside the container |
 | `STATE_DIR` | `/files/state` | Directory for state and control files inside the container. The log `receiver.log` is written here too. |
 | `WWW_DIR` | `/files/www` | Output directory of the player page, written on start. Leave unset to skip. |
+| `RECORDING_DIR` | `/files/recordings` | Where recordings are saved. Created when the first recording starts. The image default sits inside the data directory, like the three above |
 | `DASHBOARD_DIR` | unset | When set, the dashboard is read from this directory, so pages can be edited without recompiling. |
 | `TZ` | `Asia/Shanghai` | Time zone used in the log |
 | `IDLE_KEEPALIVE` | `1` | Whether to nudge the stick after an idle warning. `0` turns it off. |
@@ -328,10 +338,11 @@ xsx-files/
 │   ├── stream_armed      Empty file: streaming has been allowed for the console's current power-on. Removed when the console turns off
 │   ├── receiver.log       Receiver log. Rotated to receiver.previous.log when it passes 20MB
 │   └── ffmpeg.log         Output of ffmpeg. Appears once a session has been set up
-└── www/                   Player page (index.html and its library). Written on start and read by the media server
+├── www/                   Player page (index.html and its library). Written on start and read by the media server
+└── recordings/             Recordings. Created when the first recording starts: one MP4 per clip, with a small file of the same name next to it holding the start and end time
 ```
 
-For a backup or a migration, `auth/` and `state/control.json` are enough: the first saves you from signing in again, the second keeps your switch settings. Everything else is regenerated.
+For a backup or a migration, `auth/` and `state/control.json` are enough: the first saves you from signing in again, the second keeps your switch settings. Everything else is regenerated; recordings live in `recordings/`, copy them along if you want to keep them.
 
 ---
 
@@ -354,6 +365,12 @@ To go back to an old version, import that version's image archive and recreate a
 * **The status stays on "Waiting for XSX to turn on"**: The receiver never wakes the console. Turn the console on and it connects by itself. The matching reason in the log is `CONSOLE_OFFLINE`.
 
 * **The status is "Console is on. Streaming starts when you open a game or app"**: This is intended. The receiver starts streaming by itself only while a game or app is open on the console, not on the home screen, so a console that wakes up by itself at night to check for updates is not kept streaming. Streaming starts within about a minute after you open a game or app, and keeps going after you quit back to the home screen, until the console shuts down or you stop it; tap "Reconnect XSX" to see the home screen right away. The decision is based on Microsoft's presence API: the account is online and a title on the console is in the foreground. For this the receiver requests one more token from Microsoft and queries it once a minute (read-only, no commands are sent to the console). When it cannot read it (no answer, or an error) streaming does not start by itself, the dashboard says "Cannot read your Xbox presence", and it retries once a minute.
+
+* **A recording is shorter than what you taped, or the dashboard says "Recording stopped early: the disk could not keep up with the video"**: the recording keeps at most about 32 MB of data waiting to be written (roughly 9 seconds of video). If the disk cannot keep up for that long, the clip ends there; what was written is saved as usual and the live stream is not affected. This happens when the disk holding the recordings is slow or busy, for example during a RAID resync or a snapshot.
+
+* **"Start recording" answers "Not streaming right now"**: recording works only while streaming. Wait until the status reads "Receiving" and tap again; it can also happen in the first second or two after the picture appears.
+
+* **A file in the recordings folder ends in `.part`**: that clip was not saved completely (the receiver was killed, the disk filled up, and so on). The file is incomplete, the dashboard does not list it, and you can delete it from `recordings/` in the data directory.
 
 * **The status is "Console streaming service is not running"**: The console reports being on, but its streaming service (Cloud Streaming Service) is not running, so the receiver cannot create a session. The matching reason in the log is `Missing instance of Cloud Streaming Service`. The receiver keeps retrying: after consecutive failures the wait is 10, 20, 40, then 80 seconds, and 2 minutes from then on. Sessions that fail to set up are deleted. On real hardware this has been seen twice, both after the console woke up by itself at night. Restart the console when it happens.
 
@@ -402,6 +419,7 @@ This service is designed for a **trusted LAN**. There are no accounts or passwor
 
 * **The dashboard has no password**: any device on the LAN can open it and start or stop streaming. The dashboard only accepts access by IP, which stops impersonation by other websites, not people on the LAN.
 * **Streaming in and out has no authentication**: any device on the LAN can watch the stream, and while the receiver is not publishing, other devices can publish to the same stream name.
+* **Recordings have no authentication**: any device on the LAN can download and delete recordings from the dashboard, and start or stop recording.
 * **Credentials**: `auth/session.json` under `xsx-files/` holds your Microsoft account credentials. **Never commit it to a public repository or share it with anyone.** `.gitignore` and `.dockerignore` exclude the whole directory.
 
 Use it on a trusted LAN only, and **do not expose ports 31099, 31888 or 31935 to the Internet**.

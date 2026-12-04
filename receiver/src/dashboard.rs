@@ -1,13 +1,26 @@
 use anyhow::{Context, Result};
-use http_body_util::{BodyExt, Full, Limited};
-use hyper::{body::{Bytes, Incoming}, header, server::conn::http1, service::service_fn, Method, Request, Response, StatusCode};
+use http_body_util::{BodyExt, Full, Limited, combinators::BoxBody};
+use hyper::{body::{Bytes, Frame, Incoming}, header, server::conn::http1, service::service_fn, Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::{collections::HashMap, convert::Infallible, net::SocketAddr, path::{Path, PathBuf}, sync::Arc, time::Duration};
-use tokio::{net::TcpListener, sync::{watch, Mutex}};
+use std::{
+    collections::HashMap, convert::Infallible,
+    net::SocketAddr,
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+    pin::Pin,
+    sync::{
+        Arc, Mutex as StdMutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    task::{Context as TaskContext, Poll},
+    time::Duration,
+};
+use tokio::{io::{AsyncRead, ReadBuf}, net::{TcpListener, TcpStream}, sync::{mpsc, oneshot, watch, Mutex}};
 use crate::auth::XboxAuth;
 use crate::control::{self, Action, Command, ControlState};
+use crate::recorder::{self, RecordCommand, RecordingState, StartFailure};
 use crate::login::{self, LoginAttempt, LoginFailure, ParsedCallback};
 
 const CONTROL_BODY_LIMIT: usize = 1024;
@@ -16,11 +29,24 @@ const LOGIN_BODY_LIMIT: usize = 4096;
 // 每个连接的总限时是 10 秒，而换取令牌要联网；最多同步等这么久，超时后由后台继续完成
 const LOGIN_WAIT: Duration = Duration::from_secs(8);
 const LOGIN_POLL_INTERVAL: Duration = Duration::from_millis(250);
+// 管理页等正在收流的会话应答录制指令的最长时间。没有会话在收流时没有人应答
+const RECORD_REPLY_WAIT: Duration = Duration::from_secs(3);
+// 下载录像时一次读多少
+const DOWNLOAD_CHUNK_BYTES: usize = 128 * 1024;
+// 响应还没开始发时，一个连接最多保留这么久，挡住连上却不发请求的连接
+const IDLE_CONNECTION_LIMIT: Duration = Duration::from_secs(10);
+// 开始发录像之后只要数据还在往外走就不限时，这么久没有任何进展才断开
+const STALLED_TRANSFER_LIMIT: Duration = Duration::from_secs(30);
+const WATCHDOG_POLL: Duration = Duration::from_secs(1);
 
 struct App {
     bind: SocketAddr,
     csrf: String,
     control: watch::Sender<ControlState>,
+    // 录制指令发给正在收流的会话，它把录像的状态报回来
+    record: mpsc::Sender<RecordCommand>,
+    recording: watch::Receiver<RecordingState>,
+    recordings_dir: PathBuf,
     state_dir: PathBuf,
     files: HashMap<&'static str, (&'static str, Bytes)>,
     http: reqwest::Client,
@@ -42,23 +68,30 @@ struct LoginCallbackRequest { url: String }
 
 enum LoginOutcome { Done, Pending, Failed(LoginFailure) }
 
+// 接口的回应：整份内容已经在内存里。录像文件可能有几个 GB，它走下面边读边发的那条路
 type Reply = Response<Full<Bytes>>;
+type Streamed = Response<BoxBody<Bytes, std::io::Error>>;
+// 内存里的回应不会出错（错误类型是空的 Infallible），这里只是把类型统一成和文件流一样
+fn streamed(reply: Reply) -> Streamed { reply.map(|body| body.map_err(|never| match never {}).boxed()) }
 fn response(status: StatusCode, mime: &str, body: impl Into<Bytes>) -> Reply {
-    Response::builder().status(status)
-        .header(header::CONTENT_TYPE, mime)
+    let builder = Response::builder().status(status).header(header::CONTENT_TYPE, mime);
+    secured(builder).body(Full::new(body.into())).expect("valid response")
+}
+// 给回应带上每个回应都要有的安全相关的头
+fn secured(builder: hyper::http::response::Builder) -> hyper::http::response::Builder {
+    builder
         .header(header::CACHE_CONTROL, "no-store")
         .header(header::CONNECTION, "close")
         .header("X-Content-Type-Options", "nosniff")
         .header("Referrer-Policy", "same-origin")
         .header("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self'; frame-src 'self' http: https:; object-src 'none'; base-uri 'none'; frame-ancestors 'self'")
-        .body(Full::new(body.into())).expect("valid response")
 }
 fn json_response(status: StatusCode, body: Value) -> Reply {
     response(status, "application/json; charset=utf-8", serde_json::to_vec(&body).expect("JSON response"))
 }
 // 服务端给出的文字：接口的报错，以及登录跳回页面上的话。每一项是：标识、中文、英文。
 // 接口报错时带上标识（code），管理页按它翻译成当前语言；跳回页面的语言按浏览器的 Accept-Language 选
-const TEXTS: [(&str, &str, &str); 29] = [
+const TEXTS: [(&str, &str, &str); 38] = [
     ("forbidden_origin", "不允许的访问来源", "This address is not allowed to open the dashboard"),
     ("csrf_missing", "页面已更新，请刷新后再操作", "The page has been updated. Refresh and try again"),
     ("json_required", "需要 JSON 请求", "The request must be JSON"),
@@ -81,6 +114,15 @@ const TEXTS: [(&str, &str, &str); 29] = [
     ("rejected", "微软拒绝了这次登录", "Microsoft rejected this sign-in"),
     ("exchange_error", "向微软换取凭据失败", "Could not reach Microsoft to exchange the credentials"),
     ("store_failed", "凭据写入失败", "Could not save the credentials"),
+    ("not_streaming", "现在没有在串流，录不了", "Not streaming right now, so there is nothing to record"),
+    ("recording_busy", "已经在录制，或者上一段还在保存", "Already recording, or the previous clip is still being saved"),
+    ("recording_start_failed", "录制没能开始：录像目录写不进去，或者 ffmpeg 没能启动", "Could not start recording: the recordings folder is not writable, or ffmpeg failed to start"),
+    ("bad_record_request", "无法识别的录制请求", "Unrecognized recording request"),
+    ("bad_record_name", "不认识这个录像文件名", "Unknown recording file name"),
+    ("recording_in_progress", "这一段还在录制，不能删除", "This clip is still recording and cannot be deleted"),
+    ("delete_failed", "删除录像失败", "Could not delete the recording"),
+    ("recording_overflow", "录像提前结束：磁盘写入跟不上画面", "Recording stopped early: the disk could not keep up with the video"),
+    ("recording_failed", "录制出错，文件可能不完整", "Recording failed. The file may be incomplete"),
     ("success_title", "Xbox 登录成功", "Xbox sign-in successful"),
     ("success_body", "可以关闭此页面，回到串流管理页。", "You can close this page and go back to the dashboard."),
     ("pending_title", "正在完成登录", "Finishing sign-in"),
@@ -138,7 +180,7 @@ fn load_files(dir: &Path) -> Result<Files> {
 }
 
 // 读环境变量，组装管理页各个请求共用的状态
-fn build_app(control: watch::Sender<ControlState>, bind: SocketAddr) -> Result<App> {
+fn build_app(control: watch::Sender<ControlState>, record: mpsc::Sender<RecordCommand>, recording: watch::Receiver<RecordingState>, bind: SocketAddr) -> Result<App> {
     // 管理页的文件默认用编进程序的那一份；设置了 DASHBOARD_DIR 才改从目录读
     let files = match std::env::var("DASHBOARD_DIR") {
         Ok(dir) => load_files(Path::new(&dir))?,
@@ -147,7 +189,8 @@ fn build_app(control: watch::Sender<ControlState>, bind: SocketAddr) -> Result<A
     let mut random = [0u8; 32]; getrandom::fill(&mut random).expect("OS randomness");
     let csrf = random.iter().map(|x| format!("{x:02x}")).collect::<String>();
     Ok(App {
-        bind, csrf, control,
+        bind, csrf, control, record, recording,
+        recordings_dir: recorder::directory(),
         state_dir: PathBuf::from(std::env::var("STATE_DIR").unwrap_or_else(|_| "/state".into())),
         files, http: reqwest::Client::builder().timeout(Duration::from_secs(2)).build()?,
         media_base: std::env::var("MEDIA_HTTP_BASE").unwrap_or_else(|_| "http://127.0.0.1:8888".into()),
@@ -156,18 +199,49 @@ fn build_app(control: watch::Sender<ControlState>, bind: SocketAddr) -> Result<A
     })
 }
 
-// 一个连接一个任务，整个连接最多 10 秒（登录最多同步等 8 秒）
-async fn serve_connection(stream: tokio::net::TcpStream, app: Arc<App>) {
-    let service = service_fn(move |req| handle(req, app.clone()));
-    let mut builder = http1::Builder::new();
-    builder.keep_alive(false).max_buf_size(16384);
-    let _ = tokio::time::timeout(Duration::from_secs(10), builder.serve_connection(TokioIo::new(stream), service)).await;
+// 一个连接的进展：发出了多少块数据、最近一次是什么时候。管理页按它判断这个连接是不是停住了
+struct Progress { chunks: AtomicU64, last: StdMutex<tokio::time::Instant> }
+impl Progress {
+    fn new() -> Self { Self { chunks: AtomicU64::new(0), last: StdMutex::new(tokio::time::Instant::now()) } }
+    fn advance(&self) {
+        self.chunks.fetch_add(1, Ordering::Relaxed);
+        *self.last.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = tokio::time::Instant::now();
+    }
+    fn is_started(&self) -> bool { self.chunks.load(Ordering::Relaxed) > 0 }
+    // 离最近一次进展过了多久
+    fn idle_for(&self) -> Duration { self.last.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).elapsed() }
 }
 
-pub async fn start(control: watch::Sender<ControlState>) -> Result<()> {
+// 一个连接一个任务。响应还没开始发的时候最多等 10 秒（登录最多同步等 8 秒），挡住连上却不发请求的连接；
+// 开始发录像文件之后只要数据还在往外走就不限时，超过 30 秒没有任何进展才断开
+async fn serve_connection(stream: TcpStream, app: Arc<App>) {
+    let progress = Arc::new(Progress::new());
+    let watched = Arc::clone(&progress);
+    let service = service_fn(move |mut req| {
+        req.extensions_mut().insert(Arc::clone(&progress));
+        handle(req, app.clone())
+    });
+    let mut builder = http1::Builder::new();
+    builder.keep_alive(false).max_buf_size(16384);
+    tokio::select! {
+        _ = builder.serve_connection(TokioIo::new(stream), service) => {}
+        _ = stalled(watched) => {}
+    }
+}
+// 连接停住了就结束：还没开始传按 10 秒算，传了一部分之后按 30 秒没有进展算
+async fn stalled(progress: Arc<Progress>) {
+    loop {
+        let limit = if progress.is_started() { STALLED_TRANSFER_LIMIT } else { IDLE_CONNECTION_LIMIT };
+        let remaining = limit.saturating_sub(progress.idle_for());
+        if remaining.is_zero() { return; }
+        tokio::time::sleep(remaining.min(WATCHDOG_POLL)).await;
+    }
+}
+
+pub async fn start(control: watch::Sender<ControlState>, record: mpsc::Sender<RecordCommand>, recording: watch::Receiver<RecordingState>) -> Result<()> {
     let bind: SocketAddr = std::env::var("DASHBOARD_BIND").unwrap_or_else(|_| "0.0.0.0:8099".into())
         .parse().context("DASHBOARD_BIND 要写成「IP:端口」")?;
-    let app = Arc::new(build_app(control, bind)?);
+    let app = Arc::new(build_app(control, record, recording, bind)?);
     let listener = TcpListener::bind(bind).await.context("Dashboard listen")?;
     crate::log!("DASHBOARD listening={bind}");
     tokio::spawn(async move {
@@ -288,6 +362,7 @@ async fn status(app: &App, host: &str) -> Value {
         "version":crate::VERSION,
         "control":control,
         "receiver":receiver,
+        "recording":app.recording.borrow().clone(),
         "media": media_status(app).await,
         "auth": auth_status(app, &receiver).await,
         "csrf_token":app.csrf,
@@ -295,39 +370,44 @@ async fn status(app: &App, host: &str) -> Value {
     })
 }
 
-// GET 请求：登录跳回页、状态接口、管理页的静态文件
-async fn handle_get(req: Request<Incoming>, app: Arc<App>, is_login_callback: bool) -> Reply {
+// GET 请求：登录跳回页、状态接口、录像列表、录像文件、管理页的静态文件
+async fn handle_get(req: Request<Incoming>, app: Arc<App>, is_login_callback: bool) -> Result<Streamed, Infallible> {
     let path = req.uri().path();
+    let progress = req.extensions().get::<Arc<Progress>>().cloned();
     if is_login_callback {
         let language = req.headers().get(header::ACCEPT_LANGUAGE).and_then(|v| v.to_str().ok());
-        return login_callback_page(req.uri().query(), &app, login::Lang::from_accept_language(language)).await;
+        return Ok(streamed(login_callback_page(req.uri().query(), &app, login::Lang::from_accept_language(language)).await));
     }
     if path == "/api/status" {
         let host = request_host(req.headers(), app.bind).unwrap_or_default();
-        return json_response(StatusCode::OK, status(&app, &host).await);
+        return Ok(streamed(json_response(StatusCode::OK, status(&app, &host).await)));
     }
-    if path == "/favicon.ico" { return response(StatusCode::NO_CONTENT, "image/x-icon", Bytes::new()); }
+    if path == "/api/recordings" { return Ok(streamed(recording_list(&app))); }
+    if let Some(name) = path.strip_prefix("/recordings/") { return Ok(download(&app, name, progress).await); }
+    if path == "/favicon.ico" { return Ok(streamed(response(StatusCode::NO_CONTENT, "image/x-icon", Bytes::new()))); }
     match app.files.get(path) {
-        Some((mime, data)) => response(StatusCode::OK, mime, data.clone()),
-        None => error(StatusCode::NOT_FOUND, "not_found"),
+        Some((mime, data)) => Ok(streamed(response(StatusCode::OK, mime, data.clone()))),
+        None => Ok(streamed(error(StatusCode::NOT_FOUND, "not_found"))),
     }
 }
 
-async fn handle(req: Request<Incoming>, app: Arc<App>) -> Result<Reply, Infallible> {
+async fn handle(req: Request<Incoming>, app: Arc<App>) -> Result<Streamed, Infallible> {
     let path = req.uri().path().to_owned();
     // 微软登录完成后由浏览器跨站跳到 /auth/callback，请求里不带本页的 Host 和 Origin，不能走常规的来源校验；
     // 它的安全性由 state 和 PKCE 保证
     let is_login_callback = req.method() == Method::GET && path.ends_with("/auth/callback");
     if !is_login_callback && !origin_allowed(req.headers(), app.bind) {
-        return Ok(error(StatusCode::FORBIDDEN, "forbidden_origin"));
+        return Ok(streamed(error(StatusCode::FORBIDDEN, "forbidden_origin")));
     }
-    if req.method() == Method::GET { return Ok(handle_get(req, app, is_login_callback).await); }
-    if req.method() != Method::POST { return Ok(error(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed")); }
-    Ok(match path.as_str() {
+    if req.method() == Method::GET { return handle_get(req, app, is_login_callback).await; }
+    if req.method() != Method::POST { return Ok(streamed(error(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed"))); }
+    Ok(streamed(match path.as_str() {
         "/api/control" => control_command(req, &app).await,
+        "/api/record" => record_command(req, &app).await,
+        "/api/recordings/delete" => delete_recording(req, &app).await,
         "/api/auth/start" | "/api/auth/callback" => login_command(req, &app, &path).await,
         _ => error(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed"),
-    })
+    }))
 }
 
 async fn read_json_body(req: Request<Incoming>, app: &App, limit: usize) -> Result<Bytes, Reply> {
@@ -360,6 +440,126 @@ async fn control_command(req: Request<Incoming>, app: &Arc<App>) -> Reply {
     let control = app.control.borrow().clone();
     json_response(if changed {StatusCode::ACCEPTED} else {StatusCode::OK},
         json!({"accepted":true,"changed":changed,"control":control}))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecordRequest { enabled: bool }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeleteRecordingRequest { name: String }
+
+// 录制指令的结果
+enum RecordOutcome { Started, Stopped, Refused(StartFailure), Unanswered }
+
+async fn record_command(req: Request<Incoming>, app: &Arc<App>) -> Reply {
+    let body = match read_json_body(req, app, CONTROL_BODY_LIMIT).await {
+        Ok(body) => body,
+        Err(reply) => return reply,
+    };
+    let Ok(request) = serde_json::from_slice::<RecordRequest>(&body) else {
+        return error(StatusCode::BAD_REQUEST, "bad_record_request");
+    };
+    record_reply(record_outcome(app, request.enabled).await)
+}
+// 把指令交给正在收流的会话，等它的结果。停止是幂等的：没有会话应答也照样算停了
+async fn record_outcome(app: &App, enabled: bool) -> RecordOutcome {
+    if !enabled {
+        let (command, reply) = RecordCommand::stop();
+        let _ = ask_recorder(app, command, reply).await;
+        return RecordOutcome::Stopped;
+    }
+    let (command, reply) = RecordCommand::start();
+    match ask_recorder(app, command, reply).await {
+        Some(Ok(())) => RecordOutcome::Started,
+        Some(Err(failure)) => RecordOutcome::Refused(failure),
+        None => RecordOutcome::Unanswered,
+    }
+}
+// 发给正在收流的会话并等它应答。没有会话在收流、或者它没在时限内应答，返回 None
+async fn ask_recorder<T>(app: &App, command: RecordCommand, reply: oneshot::Receiver<T>) -> Option<T> {
+    let asked = async { app.record.send(command).await.ok()?; reply.await.ok() };
+    tokio::time::timeout(RECORD_REPLY_WAIT, asked).await.ok().flatten()
+}
+fn record_reply(outcome: RecordOutcome) -> Reply {
+    match outcome {
+        RecordOutcome::Started | RecordOutcome::Stopped => json_response(StatusCode::ACCEPTED, json!({"accepted":true})),
+        RecordOutcome::Refused(StartFailure::Busy) => error(StatusCode::CONFLICT, "recording_busy"),
+        RecordOutcome::Refused(StartFailure::NotReady) => error(StatusCode::CONFLICT, "not_streaming"),
+        RecordOutcome::Refused(StartFailure::Failed(_)) => error(StatusCode::INTERNAL_SERVER_ERROR, "recording_start_failed"),
+        RecordOutcome::Unanswered => error(StatusCode::CONFLICT, "not_streaming"),
+    }
+}
+
+async fn delete_recording(req: Request<Incoming>, app: &Arc<App>) -> Reply {
+    let body = match read_json_body(req, app, CONTROL_BODY_LIMIT).await {
+        Ok(body) => body,
+        Err(reply) => return reply,
+    };
+    let Ok(request) = serde_json::from_slice::<DeleteRecordingRequest>(&body) else {
+        return error(StatusCode::BAD_REQUEST, "bad_record_name");
+    };
+    if !recorder::is_recording_name(&request.name) { return error(StatusCode::BAD_REQUEST, "bad_record_name"); }
+    // 正在录、正在存的那一段不能删
+    if app.recording.borrow().current_name() == Some(request.name.as_str()) {
+        return error(StatusCode::CONFLICT, "recording_in_progress");
+    }
+    match recorder::remove(&app.recordings_dir, &request.name) {
+        Ok(()) => json_response(StatusCode::OK, json!({"deleted":true})),
+        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "delete_failed"),
+    }
+}
+
+fn recording_list(app: &App) -> Reply {
+    json_response(StatusCode::OK, json!({"recordings": recorder::list(&app.recordings_dir)}))
+}
+
+// 下载一段录像，边读边发。只认我们自己起的文件名，别的一律按不存在处理
+async fn download(app: &App, name: &str, progress: Option<Arc<Progress>>) -> Streamed {
+    match open_recording(&app.recordings_dir, name).await {
+        Some((file, bytes)) => file_response(file, bytes, name, progress),
+        None => streamed(error(StatusCode::NOT_FOUND, "not_found")),
+    }
+}
+// 打开录像文件。打开之后核对它就是刚才看到的那一个（同一台设备上的同一个文件）：
+// 录像目录在共享文件夹里，别的设备写得进去，不能让人放一个符号链接骗管理页把别的文件发出去
+async fn open_recording(dir: &Path, name: &str) -> Option<(tokio::fs::File, u64)> {
+    if !recorder::is_recording_name(name) { return None; }
+    let path = dir.join(name);
+    let expected = std::fs::symlink_metadata(&path).ok().filter(|meta| meta.is_file())?;
+    let file = tokio::fs::File::open(&path).await.ok()?;
+    let opened = file.metadata().await.ok()?;
+    let same_file = expected.dev() == opened.dev() && expected.ino() == opened.ino();
+    same_file.then_some((file, opened.len()))
+}
+fn file_response(file: tokio::fs::File, bytes: u64, name: &str, progress: Option<Arc<Progress>>) -> Streamed {
+    let builder = Response::builder().status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "video/mp4")
+        .header(header::CONTENT_LENGTH, bytes)
+        // 当作附件下载，文件名用录像自己的，它只含数字、一个连字符和 .mp4
+        .header(header::CONTENT_DISPOSITION, format!("attachment; filename=\"{name}\""));
+    secured(builder).body(FileStream { file, progress }.boxed()).expect("valid response")
+}
+// 边读边发的录像文件。每读到一块就记一次进展，连接的限时按进展算（见 stalled）
+struct FileStream { file: tokio::fs::File, progress: Option<Arc<Progress>> }
+impl hyper::body::Body for FileStream {
+    type Data = Bytes;
+    type Error = std::io::Error;
+    fn poll_frame(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+        let this = self.get_mut();
+        let mut storage = vec![0u8; DOWNLOAD_CHUNK_BYTES];
+        let mut buffer = ReadBuf::new(&mut storage);
+        match Pin::new(&mut this.file).poll_read(cx, &mut buffer) {
+            // 读到文件尾（一个字节都没读到）就是发完了
+            Poll::Ready(Ok(())) if buffer.filled().is_empty() => Poll::Ready(None),
+            Poll::Ready(Ok(())) => {
+                if let Some(progress) = &this.progress { progress.advance(); }
+                Poll::Ready(Some(Ok(Frame::data(Bytes::copy_from_slice(buffer.filled())))))
+            }
+            Poll::Ready(Err(error)) => Poll::Ready(Some(Err(error))),
+            Poll::Pending => Poll::Pending,
+        }
+    }
 }
 
 async fn login_command(req: Request<Incoming>, app: &Arc<App>, path: &str) -> Reply {
@@ -711,5 +911,64 @@ mod tests {
         assert_eq!(media_base("http://192.0.2.50:8888", "192.0.2.10:8099"), "http://192.0.2.50:8888", "显式配置的地址不替换");
         assert_eq!(media_base("192.0.2.50", "192.0.2.10:8099"), "192.0.2.50", "不是网址的值原样返回");
         assert_eq!(media_base("http://127.0.0.1:8888", ""), "http://127.0.0.1:8888", "拿不到访问地址时不替换");
+    }
+
+    // 连接的限时按进展算：还没开始传时停住 10 秒就断，传了一部分之后停住 30 秒才断，一直有进展的不会断
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_is_cut_only_after_it_stops_making_progress() {
+        let idle = Arc::new(Progress::new());
+        let started = tokio::time::Instant::now();
+        tokio::time::timeout(Duration::from_secs(120), stalled(Arc::clone(&idle))).await.expect("停住的连接应该被断开");
+        assert!(started.elapsed() >= IDLE_CONNECTION_LIMIT && started.elapsed() < IDLE_CONNECTION_LIMIT + WATCHDOG_POLL, "过了 {:?}", started.elapsed());
+
+        let transfer = Arc::new(Progress::new());
+        transfer.advance();
+        let started = tokio::time::Instant::now();
+        tokio::time::timeout(Duration::from_secs(120), stalled(Arc::clone(&transfer))).await.expect("传到一半停住也该断");
+        assert!(started.elapsed() >= STALLED_TRANSFER_LIMIT && started.elapsed() < STALLED_TRANSFER_LIMIT + WATCHDOG_POLL, "过了 {:?}", started.elapsed());
+
+        // 每 5 秒有一块数据：两分钟里一直不断
+        let moving = Arc::new(Progress::new());
+        let ticking = { let moving = Arc::clone(&moving); tokio::spawn(async move { loop { tokio::time::sleep(Duration::from_secs(5)).await; moving.advance(); } }) };
+        assert!(tokio::time::timeout(Duration::from_secs(120), stalled(Arc::clone(&moving))).await.is_err(), "一直有进展的连接不该被断开");
+        ticking.abort();
+    }
+
+    // 下载只认真正的录像文件：目录里放一个符号链接冒充录像，想骗管理页发出别的文件，不行
+    #[tokio::test]
+    async fn downloads_open_only_real_recording_files() {
+        let owned = std::env::temp_dir().join(format!("xsx-dashboard-download-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&owned);
+        std::fs::create_dir_all(&owned).unwrap();
+        std::fs::write(owned.join("20261204-103905.mp4"), b"video").unwrap();
+        std::fs::write(owned.join("secret.txt"), b"secret").unwrap();
+        std::os::unix::fs::symlink(owned.join("secret.txt"), owned.join("20261204-110000.mp4")).unwrap();
+        async fn opened(dir: &Path, name: &str) -> Option<u64> { open_recording(dir, name).await.map(|(_, bytes)| bytes) }
+        let dir = owned.as_path();
+        assert_eq!(opened(dir, "20261204-103905.mp4").await, Some(5));
+        assert_eq!(opened(dir, "20261204-110000.mp4").await, None, "符号链接指向的不是录像本身");
+        for name in ["secret.txt", "20261204-103905.mp4.part", "../../etc/passwd", "20261204-999999.mp4"] {
+            assert_eq!(opened(dir, name).await, None, "{name} 不该被当成录像");
+        }
+        std::fs::remove_dir_all(&owned).unwrap();
+    }
+
+    // 录制指令的每种结果：状态码和代码都是固定的，管理页按代码翻译
+    #[tokio::test]
+    async fn record_failures_carry_a_code() {
+        let cases = [
+            (RecordOutcome::Refused(StartFailure::Busy), StatusCode::CONFLICT, "recording_busy"),
+            (RecordOutcome::Refused(StartFailure::NotReady), StatusCode::CONFLICT, "not_streaming"),
+            (RecordOutcome::Unanswered, StatusCode::CONFLICT, "not_streaming"),
+            (RecordOutcome::Refused(StartFailure::Failed("spawn".to_owned())), StatusCode::INTERNAL_SERVER_ERROR, "recording_start_failed"),
+            (RecordOutcome::Started, StatusCode::ACCEPTED, ""),
+            (RecordOutcome::Stopped, StatusCode::ACCEPTED, ""),
+        ];
+        for (outcome, status, code) in cases {
+            let reply = record_reply(outcome);
+            assert_eq!(reply.status(), status);
+            let body: Value = serde_json::from_slice(&reply.into_body().collect().await.unwrap().to_bytes()).unwrap();
+            if code.is_empty() { assert_eq!(body, json!({"accepted":true})); } else { assert_eq!(body["code"], json!(code)); }
+        }
     }
 }

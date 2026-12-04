@@ -9,6 +9,7 @@ use str0m::media::{Direction,MediaKind};
 use str0m::net::{Protocol,Receive};
 use tokio::net::UdpSocket;
 use xsx_native::relay::{MediaRelay,Sample};
+use xsx_native::recorder::{RecordCommand,RecordingError,RecordingState,StartFailure,StopReason};
 use xsx_native::{auth::XboxAuth,xhome::XHomeClient,rtc::protocol::{self,InboundMsg}};
 // 收包任务：只管从套接字收包、塞进队列，别的不做。这样它几乎不会被阻塞，内核的接收缓冲区
 // 一直是空的，不会因为主循环处理慢而丢包。队列满了（主循环卡了很久）就丢掉新包并计数
@@ -335,7 +336,10 @@ async fn main()->Result<()> {
  // 这段主机开机是不是已经放行过串流。标记文件还在（比如重建应用时主机的状态没变）就接着有效
  let mut gate=StartGate::load(&state_dir());
  // 接收循环自己留一份发送端：主机关机且「开机自动串流」关着时，要由它来停掉串流
- xsx_native::dashboard::start(control_tx.clone()).await?;
+ // 录像：管理页把「开始 / 停止」发给正在收流的会话，会话把录像的状态报回来
+ let (record_tx,mut record_commands)=tokio::sync::mpsc::channel(xsx_native::recorder::COMMAND_QUEUE);
+ let (recording_tx,recording_rx)=tokio::sync::watch::channel(RecordingState::default());
+ xsx_native::dashboard::start(control_tx.clone(),record_tx,recording_rx).await?;
  loop {
   if *shutdown.borrow(){break;}
   let desired=control.borrow_and_update().clone();
@@ -349,7 +353,9 @@ async fn main()->Result<()> {
    continue;
   }
   xsx_native::health::update("connecting",serde_json::json!({"control_revision":desired.revision}))?;
-  let outcome=run_session(shutdown.clone(),control.clone(),desired.revision,&mut gate).await;
+  let outcome=run_session(shutdown.clone(),control.clone(),desired.revision,&mut gate,&mut record_commands,&recording_tx).await;
+  // 会话结束了，录像也跟着结束：管理页上的录像状态回到「没在录」
+  recording_tx.send_replace(RecordingState::default());
   if *shutdown.borrow(){break;}
   // 你动了串流开关就是明确要现在开始
   if control.borrow().revision!=desired.revision {failures=0;gate.set_armed(true);continue;}
@@ -420,7 +426,7 @@ fn console_address(configured:Option<&str>,cfg:&xsx_native::xhome::StreamConfig)
  log!("CONSOLE_ADDRESS source=config configured={address}:9002 session_details={session_details}");
  Ok(Some(SocketAddr::new(address,9002)))
 }
-async fn run_session(mut shutdown:tokio::sync::watch::Receiver<bool>,control:tokio::sync::watch::Receiver<xsx_native::control::ControlState>,revision:u64,gate:&mut StartGate)->Result<()> {
+async fn run_session(mut shutdown:tokio::sync::watch::Receiver<bool>,control:tokio::sync::watch::Receiver<xsx_native::control::ControlState>,revision:u64,gate:&mut StartGate,record_commands:&mut tokio::sync::mpsc::Receiver<RecordCommand>,recording_state:&tokio::sync::watch::Sender<RecordingState>)->Result<()> {
  let setup=async {
   let auth=XboxAuth::new();if !auth.load_cached_tokens().await.context("Authorization unavailable")?{bail!("AUTH_REQUIRED");}
   let mut client=XHomeClient::new(auth);client.login().await.context("xHome login")?;
@@ -459,7 +465,7 @@ async fn run_session(mut shutdown:tokio::sync::watch::Receiver<bool>,control:tok
  let address=console_address(std::env::var("XBOX_IP").ok().as_deref(),&cfg);
  let result=match address{
   Ok(console)=>tokio::select! {
-   value=receive(&client,&cfg.session_path,revision,console_off,console.clone())=>value,
+   value=receive(&client,&cfg.session_path,revision,console_off,console.clone(),record_commands,recording_state)=>value,
    _=shutdown.changed()=>{log!("STOP_REQUESTED");Ok(())},
    _=wait_for_revision_change(control.clone(),revision)=>{log!("CONTROL_SESSION_END");Ok(())}
   },
@@ -471,7 +477,32 @@ async fn run_session(mut shutdown:tokio::sync::watch::Receiver<bool>,control:tok
  }
  result
 }
-async fn receive(client:&XHomeClient,path:&str,revision:u64,power_off:tokio::sync::watch::Receiver<bool>,console:Option<SocketAddr>)->Result<()>{
+async fn receive(client:&XHomeClient,path:&str,revision:u64,power_off:tokio::sync::watch::Receiver<bool>,console:Option<SocketAddr>,record_commands:&mut tokio::sync::mpsc::Receiver<RecordCommand>,recording_state:&tokio::sync::watch::Sender<RecordingState>)->Result<()> {
+// 管理页发来的录制指令。开始要等画面出来以后，结果回给管理页；停止随时可以，没在录就什么都不做
+fn handle_record_command(command:RecordCommand,relay:Option<&mut MediaRelay>,state:&tokio::sync::watch::Sender<RecordingState>){
+ match command{
+  RecordCommand::Start{reply}=>{let _=reply.send(start_recording(relay,state));}
+  RecordCommand::Stop{reply}=>{stop_recording(relay,state);let _=reply.send(());}
+ }
+}
+fn start_recording(relay:Option<&mut MediaRelay>,state:&tokio::sync::watch::Sender<RecordingState>)->Result<(),StartFailure>{
+ let Some(relay)=relay else{return Err(StartFailure::NotReady);};
+ relay.start_recording(&xsx_native::recorder::directory())?;
+ let name=relay.recording_name().unwrap_or_default().to_owned();
+ state.send_replace(RecordingState::recording(&name,chrono::Utc::now().timestamp()));Ok(())
+}
+fn stop_recording(relay:Option<&mut MediaRelay>,state:&tokio::sync::watch::Sender<RecordingState>){
+ let Some(relay)=relay else{return;};
+ if !relay.stop_recording(StopReason::User){return;}
+ if let Some(name)=relay.recording_name(){state.send_replace(RecordingState::saving(name));}
+}
+// 录像存好了（或者没存成）：告诉管理页。文件这一步写盘线程已经记过日志
+fn report_recording(relay:&mut MediaRelay,state:&tokio::sync::watch::Sender<RecordingState>){
+ let Some(finished)=relay.recording_event() else{return;};
+ let error=finished.error.map(|code|RecordingError{code,name:finished.name});
+ state.send_replace(RecordingState::finished(error));
+}
+
  // 选网卡用的探测：对 UDP 调 connect 不会真发包，只是让系统按路由选一张网卡。
 // 自动模式（没配 XBOX_IP）不知道主机地址，用公网地址选默认路由的那张；配置了就直接对主机选
  let probe_target=console.unwrap_or_else(||"8.8.8.8:80".parse().expect("常量地址"));
@@ -576,8 +607,9 @@ async fn receive(client:&XHomeClient,path:&str,revision:u64,power_off:tokio::syn
     recenter_at=None;log!("PAD_RECENTER");
    }
    _=tokio::time::sleep(deadline.saturating_duration_since(Instant::now()))=>{rtc.handle_input(Input::Timeout(Instant::now())).map_err(|e|anyhow!("{e}"))?;}
+   command=record_commands.recv()=>{let Some(command)=command else{bail!("Recording command channel closed");};handle_record_command(command,relay.as_mut(),recording_state);}
    _=tick.tick()=>{
-    if let Some(out)=relay.as_mut(){out.tick()?;}
+    if let Some(out)=relay.as_mut(){out.tick()?;report_recording(out,recording_state);}
     if !connected{if let Ok(candidates)=client.poll_ice_candidates(path).await{for c in candidates{let parts=c.candidate.split_whitespace().collect::<Vec<_>>();
      // 配置了 XBOX_IP：只认和它一致的候选。自动模式：认「主机型 + 私有 IPv4 + 不是本机自己」的候选
      let wanted=match console{Some(console)=>parts.get(4).is_some_and(|v|*v==console.ip().to_string()),
