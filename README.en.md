@@ -40,14 +40,14 @@ The following terms are used throughout this document:
 | Compose file | A YAML file describing which containers to start and how each is configured: the general `docker-compose.yml`, or the ready-made files per NAS brand in [`compose/`](compose) |
 | Receiver | The program that connects to the Xbox, receives audio and video and publishes it to the media server. It also serves the dashboard |
 | Media server | The service that takes the published stream and offers it to streaming software and the player page. It uses SRS |
-| Dashboard | The web page for starting and stopping streaming, signing in and checking the status. Address in the example configurations: `http://<YOUR_HOST_IP>:31099/` |
+| Dashboard | The web page for starting and stopping streaming, recording, signing in and checking the status. Address in the example configurations: `http://<YOUR_HOST_IP>:31099/` |
 | Player page | The web page for watching the picture in a browser. Address in the example configurations: `http://<YOUR_HOST_IP>:31888/xsx/index.html` |
 | Recording | While streaming, the received picture and sound are saved to one MP4 file in the data directory. Started and stopped from the dashboard; the clip ends and is saved when the stream drops or the console shuts down |
 | Publish / pull | Publishing is sending out an audio and video stream. Pulling is receiving it. The receiver publishes. Streaming software and the player page pull |
 | RTMP / HTTP-FLV | Two streaming transport protocols. Streaming software usually supports at least one of them |
 | Transcoding / remuxing | Transcoding encodes the picture again. It costs CPU and can lose quality. Remuxing only changes the container format and does not encode again |
 | Environment variable | A setting passed to a program. They are listed under `environment:` in the compose file, and every one has a comment there |
-| Data directory | The directory holding the credentials, the running state and the player page, created automatically. `xsx-files/` next to the compose file with the general one, and fixed to `/share/ContainerStation/xsx-live/xsx-files` with the NAS one |
+| Data directory | The directory holding the credentials, the running state, the player page and the recordings, created automatically. `xsx-files/` next to the compose file with the general one, and fixed to `/share/ContainerStation/xsx-live/xsx-files` with the NAS one |
 | Credentials | The long-lived token saved after signing in. Stored in `xsx-files/auth/session.json` and renewed by the receiver |
 | Registry | The service where images are stored. `ghcr.io` is run by GitHub, Docker Hub by Docker |
 | Release | The release page on GitHub. One per version, with the importable image archive attached |
@@ -109,6 +109,11 @@ sequenceDiagram
         S-->>U: Streaming software and players pull from SRS
         R->>M: Keep the session alive at intervals
     end
+    opt Recording
+        U->>R: Start recording
+        R->>S: From the next video keyframe, copy the same data to a second ffmpeg and save an MP4
+        U->>R: Stop recording; without it, the recording stops by itself when the stream ends
+    end
     X-->>R: Idle warning, the receiver nudges the left stick
     X-->>R: Console is shutting down, the receiver ends the session and waits for power-off
 ```
@@ -117,7 +122,7 @@ The key points:
 
 * **Little goes over the Internet**: only sign-in, session setup, a read-only presence check once a minute while waiting for the console (a summary goes to `receiver.log`, the full reply whenever it changes; it contains the account id and the names of the titles in use), and small heartbeats while streaming (keeping the session alive, checking the console's power state). The dashboard signs in to the Microsoft account with OAuth authorization code and PKCE, with the password entered only on Microsoft's page. The long-lived credentials are stored in `xsx-files/auth/session.json` and renewed by the receiver. Sessions are set up through the Xbox remote play API (xHome): the receiver creates the session through it and exchanges the WebRTC connection parameters (ICE and SDP, the addresses and parameters needed to connect directly) with the console. Once the connection is up, picture and sound travel directly between the console and the receiver on the LAN, with no public relay. That keeps latency low and uses no Internet bandwidth.
 * **Video is not transcoded**: the receiver wraps the incoming H.264 frames into Matroska and hands them to ffmpeg, which writes them into RTMP with `-c:v copy`, without decoding or re-encoding, so no graphics card is needed. Only the audio is converted from Opus to AAC, because streaming software generally accepts AAC only.
-* **Recording**: while recording, the receiver copies the same data it hands to ffmpeg to a second ffmpeg, which saves it as an MP4 (video copied as is, audio converted to AAC). Recording starts from the first video keyframe after you tap "Start recording", so any player or video editor can open it, and the clip ends when the streaming session ends. Disk writes run on their own thread and never slow down the live stream.
+* **Recording**: while recording, the receiver copies the same data it hands to ffmpeg to a second ffmpeg, which saves it as an MP4 (video copied as is, audio converted to AAC). Recording starts from the first video keyframe after you tap "Start recording", so any player or video editor can open it, and the clip ends when the streaming session ends. Disk writes run on their own thread and never slow down the live stream. One more ffmpeg process runs while recording; it does not decode the video either.
 * **The controller is left alone**: the receiver sends no gamepad data. It only acts in two situations: it "says hello" right after connecting, so the session is not ended for having no client, and it nudges the left stick when nobody has touched the controller for about 10 minutes and the console is about to end the session. Details below under "Controller and keep-alive".
 * **Streaming stops by itself when the console shuts down**: the console tells the receiver, the receiver ends the session and waits for the console to power off, without reconnecting to it. Whether streaming starts again on the next power-on is decided by the "Start streaming when the console turns on" switch in the dashboard.
 * **Distribution**: SRS serves the published stream in three ways at once (HTTP-FLV, RTMP and the browser player page), so streaming software and browsers can each pick one.
@@ -129,6 +134,7 @@ The receiver is split into modules by responsibility (`receiver/src/`):
 | `main.rs` | Main loop: set up sessions and receive media according to the switch, retry on errors, handle keep-alive and console shutdown |
 | `auth.rs`, `login.rs` | Storing and renewing credentials; signing in from the dashboard |
 | `xhome.rs` | Calls to the remote play API: sign in, find the console, create the session, exchange connection parameters, keep-alive |
+| `presence.rs` | Checks your Xbox presence once a minute while waiting for the console, to tell whether somebody is using it |
 | `rtc/` | Control messages on the WebRTC data channel, and encoding of gamepad input |
 | `relay.rs` | Wraps audio and video into Matroska for ffmpeg; while recording, copies the same data to the recording |
 | `recorder.rs` | Recording files, the process and the disk writer thread; listing and deleting recordings |
@@ -150,7 +156,7 @@ The [`compose/`](compose) directory holds ready-made compose files per NAS brand
 
 ### Option A: import the image archive (recommended for NAS)
 
-1. **Download the archive** from [Releases](../../releases): `xsx-live-receiver-v1.0.1.tar.gz`. Decompress it to get the `.tar`.
+1. **Download the archive** of the latest version from [Releases](../../releases): `xsx-live-receiver-<version>.tar.gz`. Decompress it to get the `.tar`.
 2. **Import the image and create the application**, depending on your NAS brand:
    * **QNAP (Container Station)**: copy [`compose/qnap.yml`](compose/qnap.yml). On "Images", click "Import" and pick the `.tar`. Change the place marked `TODO` in the file (only the console address). On "Applications", click "Create", paste the file, then create and start.
    * **Synology (Container Manager, DSM 7.2 and above)**: copy [`compose/synology.yml`](compose/synology.yml). On "Image", click "Add" and choose "Add from file", then pick the `.tar`. On "Project", click "Create", choose a folder for the data, pick "Create docker-compose.yml", paste the edited file, and go through the wizard to the end.
@@ -261,7 +267,7 @@ Open the dashboard in a browser:
 * **Reconnect XSX**: restart the session quickly, without restarting the whole service.
 * **Live monitoring**: resolution (up to 2560×1440), frame rate, bitrate and streaming time.
 * **Preview**: open a low-latency muted preview on demand.
-* **Recording**: while streaming, tap "Start recording" and later "Stop recording"; that part of the picture is saved as one MP4 file. The video is the console's original picture (2560×1440, 60 fps, not re-encoded, about 200 MB per minute) and the audio is AAC. Files go to `recordings/` in the data directory, named by start time. The recording list in the dashboard can download them to a phone or computer, or delete them. When the stream drops or the console shuts down, the recording ends by itself and is saved up to that moment. Recording is available only while streaming.
+* **Recording**: while streaming, tap "Start recording" and later "Stop recording"; that part of the picture is saved as one MP4 file. The video is the console's original picture (2560×1440, 60 fps, not re-encoded, about 200 MB per minute) and the audio is AAC. Files go to `recordings/` in the data directory, named by the date and time of the start (for example `20260101-120000.mp4`, local time). The recording list in the dashboard can download them to a phone or computer, or delete them. When the stream drops or the console shuts down, the recording ends by itself and is saved up to that moment. Recording is available only while streaming: when not streaming, the card reads "Recording becomes available once streaming has started" and both buttons are disabled.
 * **Xbox account**: sign in to the Microsoft account. Signing in is not allowed while valid credentials exist, so other devices on the LAN cannot replace them.
 * **Start streaming when the console turns on**: streaming stops when the console shuts down. When this is on, streaming starts by itself once the console is on and a game or app is open in the foreground, so the console is not streamed when it wakes up by itself at night to check for updates; once started it keeps going until the console shuts down. When off, tap **Start streaming** yourself.
 * **Language**: switch between "中文" and "EN" at the top right of the page. See "Languages" below.
