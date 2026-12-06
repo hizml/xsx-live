@@ -334,7 +334,9 @@ async fn main()->Result<()> {
  let (control_tx,mut control)=tokio::sync::watch::channel(initial);
  let mut failures:u32=0;
  // 这段主机开机是不是已经放行过串流。标记文件还在（比如重建应用时主机的状态没变）就接着有效
- let mut gate=StartGate::load(&state_dir());
+  let mut gate=StartGate::load(&state_dir());
+ // 上一个会话是不是在服务端到期之后才被主机断开的。每段会话开头重新判断
+ let mut time_limited;
  // 接收循环自己留一份发送端：主机关机且「开机自动串流」关着时，要由它来停掉串流
  // 录像：管理页把「开始 / 停止」发给正在收流的会话，会话把录像的状态报回来
  let (record_tx,mut record_commands)=tokio::sync::mpsc::channel(xsx_native::recorder::COMMAND_QUEUE);
@@ -353,7 +355,8 @@ async fn main()->Result<()> {
    continue;
   }
   xsx_native::health::update("connecting",serde_json::json!({"control_revision":desired.revision}))?;
-  let outcome=run_session(shutdown.clone(),control.clone(),desired.revision,&mut gate,&mut record_commands,&recording_tx).await;
+  time_limited=false;
+  let outcome=run_session(shutdown.clone(),control.clone(),desired.revision,&mut gate,&mut time_limited,&mut record_commands,&recording_tx).await;
   // 会话结束了，录像也跟着结束：管理页上的录像状态回到「没在录」
   recording_tx.send_replace(RecordingState::default());
   if *shutdown.borrow(){break;}
@@ -368,30 +371,100 @@ async fn main()->Result<()> {
   if reason==SHUTDOWN_REASON{
    handle_console_shutdown(control_tx.clone(),control.clone(),desired.revision,shutdown.clone()).await;continue;
   }
-  failures=schedule_retry(failures,&reason,desired.revision,shutdown.clone(),control.clone()).await?;
+  failures=schedule_retry(failures,&reason,desired.revision,time_limited,shutdown.clone(),control.clone()).await?;
  }
  xsx_native::health::update("stopped",serde_json::json!({}))?;
  log!("STOPPED");Ok(())
 }
+// 会话续命心跳的近况：连续失败了几次、服务端最近回的状态码、第一次被拒是会话建立后第几秒
+#[derive(Clone,Default,Debug,PartialEq)]
+struct Keepalive{failures:u32,http:Option<u16>,rejected_after:Option<u64>}
+// 心跳失败的前几次每次都记日志，之后每 3 次（约一分钟）记一条，免得刷屏
+const KEEPALIVE_LOG_FULL_TIMES:u32=3;
+const KEEPALIVE_LOG_EVERY:u32=3;
+const KEEPALIVE_LOG_CHARS:usize=240;
+// 心跳连续被拒这么多次（约一分钟）才不当成网络抖动
+const KEEPALIVE_REJECTED_FAILURES:u32=3;
+// 会话在服务端到期后被主机断开：主机那边这个会话已经结束，第一次重试不用等 10 秒
+const TIME_LIMIT_RETRY_SECONDS:u64=3;
+const TIME_LIMIT_CODE:&str="SESSION_TIME_LIMIT";
+// 从「Keepalive HTTP 401 Unauthorized: …」里取出服务端回的状态码；网络错误没有状态码
+fn keepalive_status(error:&str)->Option<u16>{
+ let digits=error.split_once("HTTP ")?.1.split(|c:char|!c.is_ascii_digit()).next()?;
+ digits.parse().ok()
+}
+// 这个会话是不是已经在服务端到期：心跳连续被拒，并且服务端明确拒绝了请求（4xx）。
+// 400 不算，它的意思是会话已经过了准备阶段、不再需要这个心跳
+fn is_time_limited(keepalive:&Keepalive)->bool{
+ keepalive.failures>=KEEPALIVE_REJECTED_FAILURES&&keepalive.http.is_some_and(|code|(401..500).contains(&code))
+}
+fn should_log_keepalive(failures:u32)->bool{failures<=KEEPALIVE_LOG_FULL_TIMES||failures%KEEPALIVE_LOG_EVERY==0}
+fn http_label(http:Option<u16>)->String{http.map(|code|code.to_string()).unwrap_or_else(||"none".into())}
+// 一次心跳失败：更新近况并记日志。返回更新后的近况
+fn keepalive_failed(mut state:Keepalive,error:&str,created:Instant)->Keepalive{
+ state.failures+=1;state.http=keepalive_status(error);
+ let brief=error.chars().take(KEEPALIVE_LOG_CHARS).collect::<String>();
+ if state.http==Some(400){log!("API_KEEPALIVE state=not_needed error={brief}");return state;}
+ if state.rejected_after.is_none(){state.rejected_after=Some(created.elapsed().as_secs());}
+ if should_log_keepalive(state.failures){
+  log!("API_KEEPALIVE state=retry failures={} http={} elapsed_seconds={} error={}",state.failures,http_label(state.http),state.rejected_after.unwrap_or_default(),brief);
+ }
+ state
+}
+// 会话续命心跳。真机上这个接口在会话建立后约 4 小时 05 分开始被拒（两次实测）：
+// 之后画面照常，但主机一旦按空闲断开，再推摇杆也留不住这个会话。被拒的情况记下来，会话结束时用得上
+fn spawn_keepalive(client:XHomeClient,path:String,pulse_seconds:u64,created:Instant)->(tokio::sync::watch::Receiver<Keepalive>,tokio::task::JoinHandle<()>){
+ let (tx,rx)=tokio::sync::watch::channel(Keepalive::default());
+ let task=tokio::spawn(async move{
+  let mut state=Keepalive::default();
+  loop{
+   tokio::time::sleep(Duration::from_secs(pulse_seconds)).await;
+   match client.send_keepalive(&path).await{
+    Ok(_)=>{
+     if state.failures>=KEEPALIVE_REJECTED_FAILURES{log!("API_KEEPALIVE state=recovered failures={}",state.failures);}
+     state=Keepalive::default();
+    },
+    Err(error)=>{state=keepalive_failed(state,&error.to_string(),created);if state.http==Some(400){break;}}
+   }
+   let _=tx.send(state.clone());
+  }
+ });
+ (rx,task)
+}
+// 会话结束的收尾：删掉服务端的会话。返回这个会话是不是已经在服务端到期
+async fn close_session(client:&XHomeClient,path:&str,keepalive:&Keepalive)->bool{
+ match tokio::time::timeout(Duration::from_secs(8),client.delete_session(path)).await{
+  Ok(Ok(status))=>log!("SESSION_CLOSED http={status}"),_=>log!("SESSION_CLOSE pending_expiry=true")
+ }
+ if is_time_limited(keepalive){log!("SESSION_TIME_LIMIT failures={} http={} elapsed_seconds={}",keepalive.failures,http_label(keepalive.http),keepalive.rejected_after.unwrap_or_default());}
+ is_time_limited(keepalive)
+}
 // 建会话连续失败后的等待秒数：10、20、40、80，之后固定 120。
-// 一直 10 秒重试的话，主机状态不对时会被连续敲几个小时（真机上见过 6 小时 1300 次）
-fn retry_delay(consecutive_failures:u32,is_offline:bool)->u64{
+// 一直 10 秒重试的话，主机状态不对时会被连续敲几个小时（真机上见过 6 小时 1300 次）。
+// 上一个会话是在服务端到期后被主机断开的：主机那边它已经结束，第一次不用等 10 秒
+fn retry_delay(consecutive_failures:u32,is_offline:bool,time_limited:bool)->u64{
  if is_offline{return 60;}
+ if time_limited&&consecutive_failures<=1{return TIME_LIMIT_RETRY_SECONDS;}
  let steps:[u64;5]=[10,20,40,80,120];
  steps[(consecutive_failures.saturating_sub(1).min(4)) as usize]
 }
 // 等待重试期间重写状态文件的最长间隔。状态文件超过 35 秒没更新，健康检查和管理页都按「接收端没反应」处理
 const HEALTH_REFRESH_INTERVAL:Duration=Duration::from_secs(20);
 // 一轮会话结束后：记下失败原因，算出等多久，写状态文件，等完。返回新的连续失败次数
-async fn schedule_retry(failures_before:u32,reason:&str,revision:u64,shutdown:tokio::sync::watch::Receiver<bool>,control:tokio::sync::watch::Receiver<xsx_native::control::ControlState>)->Result<u32>{
+async fn schedule_retry(failures_before:u32,reason:&str,revision:u64,time_limited:bool,shutdown:tokio::sync::watch::Receiver<bool>,control:tokio::sync::watch::Receiver<xsx_native::control::ControlState>)->Result<u32>{
  let offline=is_console_unavailable(reason);
  // 主机开着但先不建会话的那两种等待，和「主机不在线」同样处理：每 60 秒查一次，不计入连续失败
  let waiting=offline||is_hold(reason);
  // 连续失败只数「建会话、串流」这一段的：主机不在线和会话正常结束都不算，从头再来
  let failures=if reason.is_empty()||waiting{0}else{failures_before+1};
- let delay=retry_delay(failures,waiting);
- if !reason.is_empty() {log!("SESSION_RETRY delay_seconds={delay} failures={failures} reason={reason}");}
- let code=if is_stream_service_down(reason){STREAM_SERVICE_DOWN_CODE}else{""};
+ // 「到期后才被断开」只对这一次断开有意义：会话正常结束就不算
+ let time_limited=time_limited&&!reason.is_empty();
+ let delay=retry_delay(failures,waiting,time_limited);
+ if !reason.is_empty() {
+  let limit=if time_limited{" session_time_limit=true"}else{""};
+  log!("SESSION_RETRY delay_seconds={delay} failures={failures} reason={reason}{limit}");
+ }
+ let code=if is_stream_service_down(reason){STREAM_SERVICE_DOWN_CODE}else if time_limited{TIME_LIMIT_CODE}else{""};
  let state=if waiting{"waiting_console"}else{"retrying"};
  // 原因截断，免得异常页面撑大文件
  let details=serde_json::json!({"retry_seconds":delay,"code":code,"control_revision":revision,"reason":reason.chars().take(300).collect::<String>()});
@@ -426,7 +499,7 @@ fn console_address(configured:Option<&str>,cfg:&xsx_native::xhome::StreamConfig)
  log!("CONSOLE_ADDRESS source=config configured={address}:9002 session_details={session_details}");
  Ok(Some(SocketAddr::new(address,9002)))
 }
-async fn run_session(mut shutdown:tokio::sync::watch::Receiver<bool>,control:tokio::sync::watch::Receiver<xsx_native::control::ControlState>,revision:u64,gate:&mut StartGate,record_commands:&mut tokio::sync::mpsc::Receiver<RecordCommand>,recording_state:&tokio::sync::watch::Sender<RecordingState>)->Result<()> {
+async fn run_session(mut shutdown:tokio::sync::watch::Receiver<bool>,control:tokio::sync::watch::Receiver<xsx_native::control::ControlState>,revision:u64,gate:&mut StartGate,time_limited:&mut bool,record_commands:&mut tokio::sync::mpsc::Receiver<RecordCommand>,recording_state:&tokio::sync::watch::Sender<RecordingState>)->Result<()> {
  let setup=async {
   let auth=XboxAuth::new();if !auth.load_cached_tokens().await.context("Authorization unavailable")?{bail!("AUTH_REQUIRED");}
   let mut client=XHomeClient::new(auth);client.login().await.context("xHome login")?;
@@ -449,35 +522,25 @@ async fn run_session(mut shutdown:tokio::sync::watch::Receiver<bool>,control:tok
  };
  // 会话交给正常流程，之后由下面的收尾逻辑负责删
  guard.disarm();
- let pulse_client=client.clone();let pulse_path=cfg.session_path.clone();
  let pulse_seconds=(cfg.keep_alive_pulse_seconds.unwrap_or(30)as u64/2).clamp(10,20);
- let keep_task=tokio::spawn(async move {
-  loop {
-   tokio::time::sleep(Duration::from_secs(pulse_seconds)).await;
-   match pulse_client.send_keepalive(&pulse_path).await {
-    Ok(_)=>{},
-    Err(e)=>{if e.to_string().contains("400"){log!("API_KEEPALIVE state=not_needed");break;}
-     log!("API_KEEPALIVE state=retry");}
-   }
-  }
- });
+ let (keepalive,keep_task)=spawn_keepalive(client.clone(),cfg.session_path.clone(),pulse_seconds,Instant::now());
  let (console_off,power_task)=spawn_power_probe(client.clone(),console_id);
  let address=console_address(std::env::var("XBOX_IP").ok().as_deref(),&cfg);
  let result=match address{
   Ok(console)=>tokio::select! {
-   value=receive(&client,&cfg.session_path,revision,console_off,console.clone(),record_commands,recording_state)=>value,
+   value=receive(&client,&cfg.session_path,revision,console_off,console.clone(),keepalive.clone(),record_commands,recording_state)=>value,
    _=shutdown.changed()=>{log!("STOP_REQUESTED");Ok(())},
    _=wait_for_revision_change(control.clone(),revision)=>{log!("CONTROL_SESSION_END");Ok(())}
   },
   Err(error)=>Err(error),
  };
  keep_task.abort();let _=keep_task.await;power_task.abort();let _=power_task.await;
- match tokio::time::timeout(Duration::from_secs(8),client.delete_session(&cfg.session_path)).await{
-  Ok(Ok(status))=>log!("SESSION_CLOSED http={status}"),_=>log!("SESSION_CLOSE pending_expiry=true")
- }
+ // 心跳任务已经停了，它留下的近况就是这段会话的结论
+ let ended=keepalive.borrow().clone();
+ *time_limited=close_session(&client,&cfg.session_path,&ended).await;
  result
 }
-async fn receive(client:&XHomeClient,path:&str,revision:u64,power_off:tokio::sync::watch::Receiver<bool>,console:Option<SocketAddr>,record_commands:&mut tokio::sync::mpsc::Receiver<RecordCommand>,recording_state:&tokio::sync::watch::Sender<RecordingState>)->Result<()> {
+async fn receive(client:&XHomeClient,path:&str,revision:u64,power_off:tokio::sync::watch::Receiver<bool>,console:Option<SocketAddr>,keepalive:tokio::sync::watch::Receiver<Keepalive>,record_commands:&mut tokio::sync::mpsc::Receiver<RecordCommand>,recording_state:&tokio::sync::watch::Sender<RecordingState>)->Result<()> {
 // 管理页发来的录制指令。开始要等画面出来以后，结果回给管理页；停止随时可以，没在录就什么都不做
 fn handle_record_command(command:RecordCommand,relay:Option<&mut MediaRelay>,state:&tokio::sync::watch::Sender<RecordingState>){
  match command{
@@ -592,7 +655,7 @@ fn report_recording(relay:&mut MediaRelay,state:&tokio::sync::watch::Sender<Reco
  let queue_dropped=queue_dropped.load(std::sync::atomic::Ordering::Relaxed);
  log!("MEDIA video_frames={} audio_packets={} video_bytes={} audio_bytes={} keyframes={} queue_dropped={}",vf,af,vb,ab,keyframes,queue_dropped);
  if queue_dropped>last_queue_dropped{log!("UDP_QUEUE_DROPPED total={queue_dropped}");last_queue_dropped=queue_dropped;}
-   xsx_native::health::update(if vf>0&&af>0{"streaming"}else{"connecting"},serde_json::json!({"control_revision":revision,"video_frames":vf,"audio_packets":af,"video_bytes":vb,"audio_bytes":ab,"keyframes":keyframes,"elapsed_seconds":started.elapsed().as_secs(),"lan_peer":peer_ip.map(|peer|peer.to_string()).unwrap_or_else(||"pending".into())}))?;
+   xsx_native::health::update(if vf>0&&af>0{"streaming"}else{"connecting"},serde_json::json!({"control_revision":revision,"video_frames":vf,"audio_packets":af,"video_bytes":vb,"audio_bytes":ab,"keyframes":keyframes,"elapsed_seconds":started.elapsed().as_secs(),"lan_peer":peer_ip.map(|peer|peer.to_string()).unwrap_or_else(||"pending".into()),"session_time_limit":is_time_limited(&keepalive.borrow())}))?;
    last_print=Instant::now();
   }
   if *power_off.borrow(){bail!("CONSOLE_POWER_OFF");}
@@ -643,10 +706,38 @@ mod tests {
  #[test]
  fn retry_waits_longer_after_each_failure_and_stops_growing(){
   // 主机在线时：10、20、40、80，之后固定 120
-  assert_eq!((1..=8).map(|n|retry_delay(n,false)).collect::<Vec<_>>(),[10,20,40,80,120,120,120,120]);
-  assert_eq!(retry_delay(0,false),10,"没有连续失败时和以前一样等 10 秒");
-  assert_eq!(retry_delay(0,true),60);
-  assert_eq!(retry_delay(50,true),60,"主机不在线时固定每 60 秒查一次，和失败多少次无关");
+  assert_eq!((1..=8).map(|n|retry_delay(n,false,false)).collect::<Vec<_>>(),[10,20,40,80,120,120,120,120]);
+  assert_eq!(retry_delay(0,false,false),10,"没有连续失败时和以前一样等 10 秒");
+  assert_eq!(retry_delay(0,true,false),60);
+  assert_eq!(retry_delay(50,true,false),60,"主机不在线时固定每 60 秒查一次，和失败多少次无关");
+ }
+ #[test]
+ fn a_session_cut_after_the_time_limit_reconnects_sooner(){
+  assert_eq!(retry_delay(1,false,true),3,"到期后被主机断开，第一次只等 3 秒");
+  assert_eq!((2..=6).map(|n|retry_delay(n,false,true)).collect::<Vec<_>>(),[20,40,80,120,120],"重连再失败就回到原来的退避");
+  assert_eq!(retry_delay(1,true,true),60,"主机不在线时照旧每 60 秒查一次");
+  assert_eq!(retry_delay(1,false,false),10,"别的原因断开还是等 10 秒");
+ }
+ #[test]
+ fn the_status_code_is_read_from_the_keepalive_error(){
+  // send_keepalive 失败时的原文格式；回应体里的数字不能干扰
+  assert_eq!(keepalive_status("Connection failed: Keepalive HTTP 401 Unauthorized: {\"trace\":1400,\"code\":400}"),Some(401));
+  assert_eq!(keepalive_status("Network error: operation timed out after 4001 ms"),None,"网络错误没有状态码");
+ }
+ #[test]
+ fn only_a_steady_refusal_counts_as_the_time_limit(){
+  let refused=|failures,http|Keepalive{failures,http,rejected_after:None};
+  assert!(is_time_limited(&refused(3,Some(401))));
+  assert!(is_time_limited(&refused(156,Some(404))));
+  assert!(!is_time_limited(&refused(2,Some(401))),"偶尔失败一两次不算");
+  assert!(!is_time_limited(&refused(30,None)),"网络不通不算");
+  assert!(!is_time_limited(&refused(30,Some(503))),"服务端临时故障不算");
+  assert!(!is_time_limited(&refused(30,Some(400))),"400 的意思是不再需要这个心跳");
+  assert!(!is_time_limited(&Keepalive::default()));
+ }
+ #[test]
+ fn keepalive_failures_are_logged_each_time_at_first_then_once_a_minute(){
+  assert_eq!((1..=7).filter(|n|should_log_keepalive(*n)).collect::<Vec<_>>(),[1,2,3,6]);
  }
  #[test]
  fn missing_streaming_service_is_told_apart_from_other_failures(){

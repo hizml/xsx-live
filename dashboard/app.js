@@ -60,6 +60,8 @@ const STATE_TEXTS={
  paused:{title:"state_paused_title",detail:"state_paused_detail",tone:"idle"},
  stale:{title:"state_stale_title",detail:"state_stale_detail",tone:"error"},
  live:{title:"state_live_title",detail:"state_live_detail",tone:"live"},
+ // 画面照常，但这个会话在服务端已经到期：状态栏换成之后会发生的事
+ time_limit:{title:"state_live_title",detail:"state_time_limit_detail",tone:"live"},
  retrying:{title:"state_retrying_title",detail:"state_retrying_detail"},
  connecting:{title:"state_connecting_title",detail:"state_connecting_detail"},
  preparing:{title:"state_preparing_title",detail:"state_preparing_detail"}
@@ -73,7 +75,8 @@ const WAITING_TEXTS={
 };
 // 「等待重连」时按状态文件里的原因代码换说明（i18n.js 里的键）；没有专门说明的原因用默认文案
 const RETRYING_TEXTS={
- CONSOLE_STREAM_SERVICE_DOWN:{title:"state_service_down_title",detail:"state_service_down_detail"}
+ CONSOLE_STREAM_SERVICE_DOWN:{title:"state_service_down_title",detail:"state_service_down_detail"},
+ SESSION_TIME_LIMIT:{title:"state_time_limit_retry_title",detail:"state_time_limit_retry_detail"}
 };
 // 这几种状态下接收端本来就报得慢，超过这个秒数没更新才算过期；其余状态是 35 秒
 const STALE_AFTER={connecting:180,waiting_console:90};
@@ -84,7 +87,7 @@ function pickStateText(receiver,control,details,media,age){
  if(details.control_revision!==control.revision)return {title:control.enabled?"state_starting_title":"state_stopping_title",detail:"state_switching_detail"};
  if(receiver.state==="paused")return STATE_TEXTS.paused;
  if(age>(STALE_AFTER[receiver.state]||35))return STATE_TEXTS.stale;
- if(receiver.state==="streaming"&&media.active)return STATE_TEXTS.live;
+ if(receiver.state==="streaming"&&media.active)return details.session_time_limit?STATE_TEXTS.time_limit:STATE_TEXTS.live;
  if(receiver.state==="waiting_console")return WAITING_TEXTS[details.reason]||WAITING_TEXTS.default;
  if(receiver.state==="retrying")return RETRYING_TEXTS[details.code]||STATE_TEXTS.retrying;
  if(receiver.state==="connecting")return STATE_TEXTS.connecting;

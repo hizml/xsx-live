@@ -315,7 +315,7 @@ Usually only the entry marked ★ needs changing. Everything else has a working 
 | `BIND_IP` | `0.0.0.0` | Address the SRS ports bind to on the host |
 | `DASHBOARD_BIND` | `0.0.0.0:31099` | Listen address of the dashboard. With `0.0.0.0` the page can be opened through any IP of the machine. |
 | `MEDIA_HTTP_BASE` | `http://127.0.0.1:31888` | Address other devices use to reach the media server. The default works as is (since 1.0.1): the dashboard generates the player and stream addresses from the IP you open it with. Keep the port in line with the media HTTP port (31888 in the example configurations). |
-| `OUTPUT_RTMP` | `rtmp://127.0.0.1:31935/live/xsx` | RTMP target that the receiver publishes to |
+| `OUTPUT_RTMP` | `rtmp://127.0.0.1:31935/live/xsx` | RTMP target that the receiver publishes to. The RTMP pull address shown in the dashboard follows it: when this is a loopback address (the default is), the IP in the pull address is replaced with the one you open the dashboard with |
 | `XBOX_AUTH_FILE` | `/files/auth/session.json` | Credential file inside the container |
 | `STATE_DIR` | `/files/state` | Directory for state and control files inside the container. The log `receiver.log` is written here too. |
 | `WWW_DIR` | `/files/www` | Output directory of the player page, written on start. Leave unset to skip. |
@@ -387,6 +387,8 @@ To go back to an old version, import that version's image archive and recreate a
 * **A newly opened player page takes two or three seconds to show a picture**: The media server turns off keyframe caching to keep latency low, so a new viewer waits for the next keyframe. To show a picture immediately (at the cost of higher latency), set `SRS_VHOST_PLAY_GOP_CACHE` to `on` in `docker-compose.yml`.
 
 * **The player page has no sound**: The player page starts muted. Move the mouse or a finger and tap "Sound" in the bottom-right corner. To make a browser source in streaming software start with sound, add `?audio=1` to the address.
+
+* **After about 4 hours of streaming, it drops once the controller has been idle for 10 minutes**: one remote session lasts about 4 hours 05 minutes on the Microsoft service side (measured twice on real hardware). After that the picture goes on as long as someone keeps playing; once about 10 minutes pass without controller input, the console drops the connection (seen once on real hardware) and the receiver reconnects by itself, interrupting the stream for a dozen seconds or so. Once the session has expired, the dashboard says so in advance. In the log this shows up as `API_KEEPALIVE state=retry … http=…` and `SESSION_TIME_LIMIT`.
 
 * **Streaming dropped after a long time without touching the controller**: By default it does not: when the console warns about idleness, the receiver nudges the stick to keep the session. With `IDLE_KEEPALIVE` set to `0`, the console ends the session after about 12 minutes without controller input. That is a rule of the console.
 

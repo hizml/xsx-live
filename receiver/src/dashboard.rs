@@ -317,8 +317,9 @@ async fn media_status(app: &App) -> Value {
     }
 }
 
-// 分发服务对外的根地址。MEDIA_HTTP_BASE 指向本机回环地址（也就是默认值，说明没有专门配置）时，
-// 改用浏览器访问管理页用的 IP：分发服务和管理页跑在同一台机器上，这样别的设备拿到的地址才是对的
+// 分发服务对外的地址，播放页、拉流地址和 RTMP 拉流地址都从它来。
+// 配置指向本机回环地址（也就是默认值，说明没有专门配置）时，改用浏览器访问管理页用的 IP：
+// 分发服务和管理页跑在同一台机器上，这样别的设备拿到的地址才是对的
 fn media_base(configured: &str, host: &str) -> String {
     let configured = configured.trim_end_matches('/');
     let Some((scheme, address)) = configured.split_once("://") else { return configured.to_owned() };
@@ -349,7 +350,8 @@ fn links(app: &App, host: &str) -> Value {
         "dashboard":format!("http://{host}/"),
         "browser":format!("{base}/xsx/index.html"),
         "flv":format!("{base}/live/xsx.flv"),
-        "rtmp":app.rtmp,
+        // 推流地址指向本机时，拉流地址同样换成访问管理页的 IP
+        "rtmp":media_base(&app.rtmp, host),
         "preview":format!("{base}/xsx/index.html?audio=0")
     })
 }
@@ -896,7 +898,8 @@ mod tests {
         assert!(zh.contains("<html lang=\"zh-CN\">") && zh.contains("<p>第一段</p><p>&lt;b&gt;原样显示&lt;/b&gt;</p>"), "{zh}");
     }
 
-    // MEDIA_HTTP_BASE 是默认的回环地址时，播放地址用访问管理页的 IP 生成；显式配置了别的地址则原样使用
+    // MEDIA_HTTP_BASE 是默认的回环地址时，播放地址用访问管理页的 IP 生成；显式配置了别的地址则原样使用。
+    // RTMP 拉流地址按 OUTPUT_RTMP 走同一个规则
     #[test]
     fn media_links_follow_the_access_address_unless_configured() {
         for (configured, expected) in [
@@ -904,11 +907,13 @@ mod tests {
             ("http://localhost:8888/", "http://192.0.2.10:8888"),
             ("http://127.0.0.1:8888/srs", "http://192.0.2.10:8888/srs"),
             ("http://127.0.0.1", "http://192.0.2.10"),
+            ("rtmp://127.0.0.1:1935/live/xsx", "rtmp://192.0.2.10:1935/live/xsx"),
         ] {
             assert_eq!(media_base(configured, "192.0.2.10:8099"), expected, "{configured}");
         }
         assert_eq!(media_base("http://[::1]:8888", "[::1]:8099"), "http://[::1]:8888");
         assert_eq!(media_base("http://192.0.2.50:8888", "192.0.2.10:8099"), "http://192.0.2.50:8888", "显式配置的地址不替换");
+        assert_eq!(media_base("rtmp://media.example:1935/live/xsx", "192.0.2.10:8099"), "rtmp://media.example:1935/live/xsx", "推流到别的机器时不替换");
         assert_eq!(media_base("192.0.2.50", "192.0.2.10:8099"), "192.0.2.50", "不是网址的值原样返回");
         assert_eq!(media_base("http://127.0.0.1:8888", ""), "http://127.0.0.1:8888", "拿不到访问地址时不替换");
     }
