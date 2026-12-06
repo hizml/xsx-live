@@ -138,6 +138,7 @@ sequenceDiagram
 | `rtc/` | WebRTC 数据通道上的控制消息，以及手柄输入的编码 |
 | `relay.rs` | 把音视频封装成 Matroska 喂给 ffmpeg；录像时把同一份数据再抄一份给录像 |
 | `recorder.rs` | 录像的文件、进程和写盘线程；录像的列表和删除 |
+| `probe.rs` | 诊断记录：每个会话开头的 300 帧画面、300 个声音包各记一行 `MEDIA_PROBE`，主机发来的同步报告每份记一行 `SYNC_REPORT`；只写日志，不碰数据 |
 | `dashboard.rs` | 管理页和接口，含访问来源校验 |
 | `control.rs` | 串流开关和「开机自动串流」的保存 |
 | `health.rs`、`logging.rs`、`assets.rs` | 状态文件、日志文件、播放页文件的安装 |
@@ -209,6 +210,7 @@ docker compose logs -f receiver
 ```
 
 * 日志同时写入数据目录的 `state/receiver.log`，每行带本地时间。
+* 每个会话开头约 5–6 秒内的 `MEDIA_PROBE` 行和 `SYNC_REPORT` 行是诊断记录，用来核对声音和画面的时间戳，不影响串流和录像。
 * 升级到新版本的方法见下文「更新版本」。
 
 ---

@@ -138,6 +138,7 @@ The receiver is split into modules by responsibility (`receiver/src/`):
 | `rtc/` | Control messages on the WebRTC data channel, and encoding of gamepad input |
 | `relay.rs` | Wraps audio and video into Matroska for ffmpeg; while recording, copies the same data to the recording |
 | `recorder.rs` | Recording files, the process and the disk writer thread; listing and deleting recordings |
+| `probe.rs` | Diagnostics: for the first 300 video frames and 300 audio packets of each session, one `MEDIA_PROBE` line each, plus one `SYNC_REPORT` line per sender report from the console. Logging only; it does not touch the data |
 | `dashboard.rs` | Dashboard and API, including the origin check |
 | `control.rs` | Saving the streaming switch and "start on power-on" |
 | `health.rs`, `logging.rs`, `assets.rs` | Status file, log file, installing the player page files |
@@ -209,6 +210,7 @@ docker compose logs -f receiver
 ```
 
 * The log is also written to `state/receiver.log` in the data directory, one line per entry with local time.
+* The `MEDIA_PROBE` and `SYNC_REPORT` lines in about the first 5–6 seconds of each session are diagnostics for checking audio and video timestamps. They do not affect streaming or recording.
 * For moving to a new version, see "Updating" below.
 
 ---
