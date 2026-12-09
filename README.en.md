@@ -122,6 +122,7 @@ The key points:
 
 * **Little goes over the Internet**: only sign-in, session setup, a read-only presence check once a minute while waiting for the console (a summary goes to `receiver.log`, the full reply whenever it changes; it contains the account id and the names of the titles in use), and small heartbeats while streaming (keeping the session alive, checking the console's power state). The dashboard signs in to the Microsoft account with OAuth authorization code and PKCE, with the password entered only on Microsoft's page. The long-lived credentials are stored in `xsx-files/auth/session.json` and renewed by the receiver. Sessions are set up through the Xbox remote play API (xHome): the receiver creates the session through it and exchanges the WebRTC connection parameters (ICE and SDP, the addresses and parameters needed to connect directly) with the console. Once the connection is up, picture and sound travel directly between the console and the receiver on the LAN, with no public relay. That keeps latency low and uses no Internet bandwidth.
 * **Video is not transcoded**: the receiver wraps the incoming H.264 frames into Matroska and hands them to ffmpeg, which writes them into RTMP with `-c:v copy`, without decoding or re-encoding, so no graphics card is needed. Only the audio is converted from Opus to AAC, because streaming software generally accepts AAC only.
+* **Audio lines up with video**: the timestamps the console puts on audio and on video come from two separate counters, so the receiver has to line them up itself. At the start of each session it first waits for the console's sender reports (usually a second or two, up to about 4 seconds measured, 6 seconds at most), starts the audio timeline from the reports, and only then begins handing data to ffmpeg. Without reports it lines them up by the arrival time of the first packet of each.
 * **Recording**: while recording, the receiver copies the same data it hands to ffmpeg to a second ffmpeg, which saves it as an MP4 (video copied as is, audio converted to AAC). Recording starts from the first video keyframe after you tap "Start recording", so any player or video editor can open it, and the clip ends when the streaming session ends. Disk writes run on their own thread and never slow down the live stream. One more ffmpeg process runs while recording; it does not decode the video either.
 * **The controller is left alone**: the receiver sends no gamepad data. It only acts in two situations: it "says hello" right after connecting, so the session is not ended for having no client, and it nudges the left stick when nobody has touched the controller for about 10 minutes and the console is about to end the session. Details below under "Controller and keep-alive".
 * **Streaming stops by itself when the console shuts down**: the console tells the receiver, the receiver ends the session and waits for the console to power off, without reconnecting to it. Whether streaming starts again on the next power-on is decided by the "Start streaming when the console turns on" switch in the dashboard.
@@ -138,7 +139,7 @@ The receiver is split into modules by responsibility (`receiver/src/`):
 | `rtc/` | Control messages on the WebRTC data channel, and encoding of gamepad input |
 | `relay.rs` | Wraps audio and video into Matroska for ffmpeg; while recording, copies the same data to the recording |
 | `recorder.rs` | Recording files, the process and the disk writer thread; listing and deleting recordings |
-| `probe.rs` | Diagnostics: for the first 300 video frames and 300 audio packets of each session, one `MEDIA_PROBE` line each, plus one `SYNC_REPORT` line per sender report from the console. Logging only; it does not touch the data |
+| `sync.rs` | Works out where the audio timeline starts, from the console's sender reports, so that audio and video line up |
 | `dashboard.rs` | Dashboard and API, including the origin check |
 | `control.rs` | Saving the streaming switch and "start on power-on" |
 | `health.rs`, `logging.rs`, `assets.rs` | Status file, log file, installing the player page files |
@@ -210,7 +211,7 @@ docker compose logs -f receiver
 ```
 
 * The log is also written to `state/receiver.log` in the data directory, one line per entry with local time.
-* The `MEDIA_PROBE` and `SYNC_REPORT` lines in about the first 5–6 seconds of each session are diagnostics for checking audio and video timestamps. They do not affect streaming or recording.
+* Near the start of each session there is one `SYNC_ALIGNED` line (audio was lined up with video from the console's sender reports; `shift_us` is how far the audio timeline was moved, in microseconds) or one `SYNC_FALLBACK` line (no reports arrived, or what they worked out to was not trusted, so audio was lined up by the arrival time of its first packet instead; `reason` says which). The console's sender reports are logged as `SYNC_REPORT`, at most 4 per stream.
 * For moving to a new version, see "Updating" below.
 
 ---
@@ -376,7 +377,7 @@ To go back to an old version, import that version's image archive and recreate a
 
 * **A recording is shorter than what you taped, or the dashboard says "Recording stopped early: the disk could not keep up with the video"**: the recording keeps at most about 32 MB of data waiting to be written (roughly 9 seconds of video). If the disk cannot keep up for that long, the clip ends there; what was written is saved as usual and the live stream is not affected. This happens when the disk holding the recordings is slow or busy, for example during a RAID resync or a snapshot.
 
-* **"Start recording" answers "Not streaming right now"**: recording works only while streaming. Wait until the status reads "Receiving" and tap again; it can also happen in the first second or two after the picture appears.
+* **"Start recording" answers "Not streaming right now"**: recording works only while streaming. Wait until the status reads "Receiving" and tap again. It can also happen in the first few seconds of each session, while the receiver is still waiting for the console's sender reports.
 
 * **A file in the recordings folder ends in `.part`**: that clip was not saved completely (the receiver was killed, the disk filled up, and so on). The file is incomplete, the dashboard does not list it, and you can delete it from `recordings/` in the data directory.
 
@@ -386,6 +387,7 @@ To go back to an old version, import that version's image archive and recreate a
 
 * **"The sign-in has expired" or "Sign-in verification failed"**: Finish within 10 minutes of clicking **Sign in**, and use the redirect URL that belongs to that sign-in. Go back to the dashboard and start again.
 
+* **Each time streaming starts, the live stream shows a picture only after a few seconds**: the receiver is waiting for the console's sender reports (usually a second or two, 6 seconds at most) to line up audio and video timestamps. Those few seconds are what keeps audio and video in sync in the live stream.
 * **A newly opened player page takes two or three seconds to show a picture**: The media server turns off keyframe caching to keep latency low, so a new viewer waits for the next keyframe. To show a picture immediately (at the cost of higher latency), set `SRS_VHOST_PLAY_GOP_CACHE` to `on` in `docker-compose.yml`.
 
 * **The player page has no sound**: The player page starts muted. Move the mouse or a finger and tap "Sound" in the bottom-right corner. To make a browser source in streaming software start with sound, add `?audio=1` to the address.

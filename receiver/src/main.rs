@@ -5,12 +5,12 @@ use std::{collections::HashMap,net::{IpAddr,SocketAddr,UdpSocket as StdUdpSocket
 use str0m::{Rtc,Candidate,Event,Input,Output};
 use str0m::channel::{ChannelId,ChannelConfig};
 use str0m::change::SdpAnswer;
-use str0m::media::{Direction,MediaKind};
+use str0m::media::{Direction,MediaKind,SenderFeedback};
 use str0m::net::{Protocol,Receive};
 use tokio::net::UdpSocket;
 use xsx_native::relay::{MediaRelay,Sample};
 use xsx_native::recorder::{RecordCommand,RecordingError,RecordingState,StartFailure,StopReason};
-use xsx_native::probe::{Arrival,Kind,Probe,SyncReport};
+use xsx_native::sync::Stream;
 use xsx_native::{auth::XboxAuth,xhome::XHomeClient,rtc::protocol::{self,InboundMsg}};
 // 收包任务：只管从套接字收包、塞进队列，别的不做。这样它几乎不会被阻塞，内核的接收缓冲区
 // 一直是空的，不会因为主循环处理慢而丢包。队列满了（主循环卡了很久）就丢掉新包并计数
@@ -566,6 +566,11 @@ fn report_recording(relay:&mut MediaRelay,state:&tokio::sync::watch::Sender<Reco
  let error=finished.error.map(|code|RecordingError{code,name:finished.name});
  state.send_replace(RecordingState::finished(error));
 }
+// 主机的同步报告交给分发链路，它靠这个给声音定时间轴的起点。报告里的时间戳按这种流的时钟频率折算
+fn pass_sync_report(relay:Option<&mut MediaRelay>,feedback:&SenderFeedback,stream:Stream)->Result<()>{
+ let info=feedback.sender_info;
+ match relay{Some(relay)=>relay.sync_report(stream,info.ntp_time,info.rtp_time.numer(),*info.ssrc,info.sender_packet_count,info.sender_octet_count),None=>Ok(())}
+}
 
  // 选网卡用的探测：对 UDP 调 connect 不会真发包，只是让系统按路由选一张网卡。
 // 自动模式（没配 XBOX_IP）不知道主机地址，用公网地址选默认路由的那张；配置了就直接对主机选
@@ -614,8 +619,6 @@ fn report_recording(relay:&mut MediaRelay,state:&tokio::sync::watch::Sender<Reco
  let idle_keepalive_enabled=std::env::var("IDLE_KEEPALIVE").map(|v|v.trim()!="0").unwrap_or(true);
  let mut pad=PadPulse::default();let mut recenter_at:Option<Instant>=None;let mut seen:HashMap<String,u32>=HashMap::new();
  let started=Instant::now();let mut vf=0u64;let mut af=0u64;let mut vb=0u64;let mut ab=0u64;let mut keyframes=0u64;
- // 会话开头的诊断记录：画面和声音的到达时刻、主机时间戳、同步报告，只写日志
- let mut probe=Probe::new(started);
  let mut connected=false;let mut handshake=false;let mut last_queue_dropped=0u64;
  // 循环偶尔被卡住时，错过的 tick 不补发，否则手柄动作的每一步会被挤在一起
  let mut tick=tokio::time::interval(Duration::from_millis(500));tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -643,7 +646,6 @@ fn report_recording(relay:&mut MediaRelay,state:&tokio::sync::watch::Sender<Reco
       InboundMsg::ServerDisconnect(reason)=>bail!("{}",describe_disconnect(reason)),_=>{}
      }},
      Event::MediaData(data)=>{
-      probe.media(Kind::from_mid(data.mid,video_mid),&Arrival::from_media(&data,started,Instant::now()));
       if data.mid==video_mid{
        if vf==0{log!("VIDEO_CODEC {:?}",data.params.spec().codec);}
        vf+=1;vb+=data.data.len()as u64;if data.is_keyframe(){keyframes+=1;}
@@ -651,7 +653,7 @@ fn report_recording(relay:&mut MediaRelay,state:&tokio::sync::watch::Sender<Reco
        if let Some(out)=relay.as_mut(){out.video(sample_of(&data))?;}
       }else{if af==0{log!("AUDIO_CODEC {:?}",data.params.spec().codec);}af+=1;ab+=data.data.len()as u64;if let Some(out)=relay.as_mut(){out.audio(sample_of(&data))?;}}
      },
-     Event::SenderFeedback(feedback)=>{probe.report(Kind::from_mid(feedback.mid,video_mid),&SyncReport::from_feedback(&feedback,started));},
+     Event::SenderFeedback(feedback)=>{pass_sync_report(relay.as_mut(),&feedback,if feedback.mid==video_mid{Stream::Video}else{Stream::Audio})?;},
      _=>{}
     }
    }

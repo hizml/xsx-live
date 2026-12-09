@@ -1,6 +1,7 @@
 use anyhow::{Result,bail};
 use crate::recorder::{FeedError,Finished,Recording,SHUTDOWN_FINALIZE_WAIT,StartFailure,StopReason};
-use std::{path::{Path,PathBuf},process::{Child,ChildStdin,Command,Stdio},time::Instant,fs::OpenOptions,io::Write,collections::VecDeque,os::unix::fs::OpenOptionsExt};
+use crate::sync::{Aligner,Anchor,Report,State,Stream};
+use std::{path::{Path,PathBuf},process::{Child,ChildStdin,Command,Stdio},time::{Instant,SystemTime},fs::OpenOptions,io::Write,collections::VecDeque,os::unix::fs::OpenOptionsExt};
 // 一帧音视频数据：从 WebRTC 收到的数据里取出分发用得上的部分
 #[derive(Clone,Copy)]
 pub struct Sample<'a>{pub data:&'a [u8],pub time:u64,pub is_contiguous:bool,pub is_keyframe:bool}
@@ -53,16 +54,48 @@ impl Clock{
   self.last=Some((source,stamp));
   stamp/1000
  }
+ // 把这条流时间轴的起点定在指定的位置：源时间戳 source 的输出时间戳是 out（微秒）。
+ // 平时的起点是首包到达的时刻；按主机的同步报告对齐时，声音的起点由报告算出来
+ fn anchor(&mut self,source:u64,out:u64){self.first=Some((source,out));}
 }
 // 新旧两份 SPS 各自的画面尺寸
 fn sps_sizes(current:&[u8],incoming:&[u8])->Result<((u32,u32),(u32,u32))>{Ok((dimensions(current)?,dimensions(incoming)?))}
 fn hex(bytes:&[u8])->String{bytes.iter().map(|b|format!("{b:02x}")).collect()}
 pub struct MediaRelay{
- child:Child,pipe:Option<ChildStdin>,started:Instant,video_clock:Clock,audio_clock:Clock,sps:Vec<u8>,pps:Vec<u8>,ready:bool,await_key:bool,cluster:Option<u64>,queued_audio:VecDeque<(u64,Vec<u8>)>,pub video_frames:u64,pub audio_packets:u64,tape:Tape
+ child:Child,pipe:Option<ChildStdin>,started:Instant,video_clock:Clock,audio_clock:Clock,sps:Vec<u8>,pps:Vec<u8>,ready:bool,await_key:bool,cluster:Option<u64>,queued_audio:VecDeque<(u64,Vec<u8>)>,pub video_frames:u64,pub audio_packets:u64,tape:Tape,
+ sync:Aligner,pending:Vec<Pending>,pending_bytes:usize,hold_since:Option<u64>,reports_logged:[u32;2],limits:Limits,is_replaying:bool,
+ // 测试用：实际写出去的每一帧（包）的源时间戳和输出时间戳
+ #[cfg(test)] stamps:Vec<Stamp>
 }
 // Matroska 里视频轨和音频轨的编号（轨道从 1 数起）
 const VIDEO_TRACK:u8=1;
 const AUDIO_TRACK:u8=2;
+// 每个会话开头等主机的同步报告，最多等这么久，从第一个包到达算起。真机上两种流都到齐要 0.8 到 4.1 秒
+const SYNC_WAIT_US:u64=6_000_000;
+// 等待期间攒下的数据最多这么多（27 Mbps 下 6 秒约 20 MB），超过了就不等了
+const SYNC_HOLD_BYTES:usize=64*1024*1024;
+// 同步报告算出的声音起点离「按到达时刻」差这么多以上，就认为报告不对、不采用。真机上挪动最多见过 3.7 秒
+const SYNC_TRUST_US:i64=10_000_000;
+// 每种流的同步报告最多记几份进日志
+const SYNC_LOG_REPORTS:u32=4;
+// 画面还没开始时声音先攒着，最多这么多包
+const QUEUED_AUDIO_LIMIT:usize=200;
+// 等主机的同步报告时用的限度。平时用默认值，测试里可以缩短
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct Limits{pub wait_us:u64,pub hold_bytes:usize}
+impl Default for Limits{fn default()->Self{Self{wait_us:SYNC_WAIT_US,hold_bytes:SYNC_HOLD_BYTES}}}
+// 等主机的同步报告期间先攒着的一帧画面或一个声音包。arrived 是它收齐的时刻（自己启动以来的微秒）
+struct Pending{track:u8,time:u64,arrived:u64,is_contiguous:bool,is_keyframe:bool,data:Vec<u8>}
+impl Pending{
+ fn at(track:u8,sample:Sample<'_>,arrived:u64)->Self{Self{track,time:sample.time,arrived,is_contiguous:sample.is_contiguous,is_keyframe:sample.is_keyframe,data:sample.data.to_vec()}}
+}
+#[cfg(test)]
+#[derive(Debug)]
+struct Stamp{track:u8,time:u64,arrived_ms:u64,out_ms:u64}
+// 等待是怎么结束的：对齐了，或者没等到的原因
+#[derive(Debug,PartialEq)]
+enum Outcome{Aligned,Unaligned(&'static str)}
+fn first_of(pending:&[Pending],track:u8)->Option<&Pending>{pending.iter().find(|p|p.track==track)}
 // 录像的分接口：分发给 ffmpeg 的数据从这里再抄一份给录像。录像要从视频关键帧开始录（解码得从关键帧起），
 // 所以先等下一个关键帧；Matroska 的头、簇的开头要补在它前面，它拿到的才是一份完整的流
 #[derive(Default)]
@@ -100,10 +133,13 @@ impl Tape{
   if !is_contiguous||awaiting_key&&!is_key{FrameDecision::WaitForKey}else{FrameDecision::Write}
  }
 impl MediaRelay{
- pub fn new(url:&str)->Result<Self>{
-  let mut child=Command::new(crate::recorder::ffmpeg_path()).args(["-hide_banner","-nostdin","-loglevel","warning","-fflags","+genpts+discardcorrupt","-analyzeduration","1000000","-probesize","2000000","-f","matroska","-i","pipe:0","-map","0:v:0","-map","0:a:0","-c:v","copy","-c:a","aac","-ar","48000","-ac","2","-b:a","160k","-af","aresample=async=1:first_pts=0","-max_interleave_delta","1000000","-flvflags","no_duration_filesize","-f","flv","-rw_timeout","8000000"]).arg(url).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Self::ffmpeg_log()?).spawn()?;
-  let pipe=Some(child.stdin.take().expect("piped FFmpeg input"));
-  Ok(Self{child,pipe,started:Instant::now(),video_clock:Clock::default(),audio_clock:Clock::default(),sps:vec![],pps:vec![],ready:false,await_key:true,cluster:None,queued_audio:VecDeque::new(),video_frames:0,audio_packets:0,tape:Tape::default()})
+ pub fn new(url:&str)->Result<Self>{Self::with_limits(url,Limits::default())}
+ pub fn with_limits(url:&str,limits:Limits)->Result<Self>{
+  let mut child=Self::spawn_ffmpeg(url)?;let pipe=Some(child.stdin.take().expect("piped FFmpeg input"));
+  Ok(Self{child,pipe,started:Instant::now(),video_clock:Clock::default(),audio_clock:Clock::default(),sps:vec![],pps:vec![],ready:false,await_key:true,cluster:None,queued_audio:VecDeque::new(),video_frames:0,audio_packets:0,tape:Tape::default(),sync:Aligner::default(),pending:vec![],pending_bytes:0,hold_since:None,reports_logged:[0;2],limits,is_replaying:false,#[cfg(test)] stamps:vec![]})
+ }
+ fn spawn_ffmpeg(url:&str)->Result<Child>{
+  Ok(Command::new(crate::recorder::ffmpeg_path()).args(["-hide_banner","-nostdin","-loglevel","warning","-fflags","+genpts+discardcorrupt","-analyzeduration","1000000","-probesize","2000000","-f","matroska","-i","pipe:0","-map","0:v:0","-map","0:a:0","-c:v","copy","-c:a","aac","-ar","48000","-ac","2","-b:a","160k","-af","aresample=async=1:first_pts=0","-max_interleave_delta","1000000","-flvflags","no_duration_filesize","-f","flv","-rw_timeout","8000000"]).arg(url).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Self::ffmpeg_log()?).spawn()?)
  }
  // ffmpeg 的报错写进状态目录里的 ffmpeg.log，超过 2MB 先转存。分发和录像的 ffmpeg 共用这一份
  fn ffmpeg_log()->Result<Stdio>{
@@ -112,6 +148,11 @@ impl MediaRelay{
   Ok(OpenOptions::new().create(true).append(true).mode(0o600).open(log)?.into())
  }
  fn pipe(&mut self)->&mut ChildStdin{self.pipe.as_mut().expect("ffmpeg input is open")}
+ fn arrived(&self)->u64{self.started.elapsed().as_micros()as u64}
+ // 还在等主机的同步报告
+ fn is_holding(&self)->bool{self.sync.state()==State::Waiting}
+ fn has_both_streams(&self)->bool{first_of(&self.pending,VIDEO_TRACK).is_some()&&first_of(&self.pending,AUDIO_TRACK).is_some()}
+ fn has_waited_too_long(&self)->bool{self.hold_since.is_some_and(|since|self.arrived().saturating_sub(since)>=self.limits.wait_us)}
  // 主机在开播一两秒后会调整一次编码参数，运行中也可能再调（例如长时间没人操作时屏幕变暗），
  // 每次都会重新发一份 SPS。这里一律接着写：新 SPS 就在这一帧里，播放端会自己更新，串流不会断。
  // 新 SPS 解析不出来才重连
@@ -145,22 +186,93 @@ impl MediaRelay{
   self.pipe().write_all(bytes)?;self.tape.copy(bytes,piece,starts_now,self.cluster);Ok(())
  }
  pub fn video(&mut self,sample:Sample<'_>)->Result<()>{
-  let pts=self.video_clock.timestamp(sample.time,self.started.elapsed().as_micros()as u64);let units=nals(sample.data);let key=sample.is_keyframe||units.iter().any(|n|n[0]&31==5);
-  for n in &units{match n[0]&31{7=>{if self.ready{self.check_sps_change(n)?;}self.sps=n.to_vec();},8=>self.pps=n.to_vec(),_=>{}}}
-  match frame_decision(sample.is_contiguous,key,self.await_key){
-   FrameDecision::Write=>{}
-   FrameDecision::WaitForKey=>{if !self.await_key{crate::log!("VIDEO_FRAME_DROPPED key={key} reason={}",if sample.is_contiguous{"awaiting_key"}else{"incomplete"});}
-    self.await_key=true;return Ok(());}
-  }
-  if self.sps.is_empty()||self.pps.is_empty(){return Ok(());}
-  if !self.ready{self.header()?;while let Some((t,b))=self.queued_audio.pop_front(){self.block(AUDIO_TRACK,t,true,&b)?;}}
-  self.await_key=false;let mut frame=Vec::with_capacity(sample.data.len());for nal in units{frame.extend_from_slice(&(nal.len()as u32).to_be_bytes());frame.extend_from_slice(nal);}
-  self.block(VIDEO_TRACK,pts,key,&frame)?;self.video_frames+=1;Ok(())
+  if self.is_holding(){return self.hold(VIDEO_TRACK,sample);}
+  self.emit_video(Pending::at(VIDEO_TRACK,sample,self.arrived()))
  }
  pub fn audio(&mut self,sample:Sample<'_>)->Result<()>{
-  let pts=self.audio_clock.timestamp(sample.time,self.started.elapsed().as_micros()as u64);if self.ready{self.block(AUDIO_TRACK,pts,true,sample.data)?;}else{if self.queued_audio.len()>=200{self.queued_audio.pop_front();}self.queued_audio.push_back((pts,sample.data.to_vec()));}
-  self.audio_packets+=1;Ok(())
+  if self.is_holding(){return self.hold(AUDIO_TRACK,sample);}
+  self.emit_audio(Pending::at(AUDIO_TRACK,sample,self.arrived()))
  }
+ // 主机发来一种流的同步报告。等待期间两种流的报告都到齐、画面和声音也都有了，就给声音定起点、把攒着的写出去
+ pub fn sync_report(&mut self,stream:Stream,ntp:SystemTime,rtp:u64,ssrc:u32,packets:u32,octets:u32)->Result<()>{
+  let report=Report::new(ntp,rtp,stream.clock_hz());self.log_report(stream,report,rtp,ssrc,packets,octets);
+  if self.sync.report(stream,report)&&self.sync.is_complete()&&self.has_both_streams(){return self.release(Outcome::Aligned);}
+  Ok(())
+ }
+ fn log_report(&mut self,stream:Stream,report:Report,rtp:u64,ssrc:u32,packets:u32,octets:u32){
+  let index=self.reports_logged[stream.slot()];if index>=SYNC_LOG_REPORTS{return;}
+  self.reports_logged[stream.slot()]=index+1;
+  crate::log!("SYNC_REPORT kind={} index={} at_us={} ssrc={ssrc} ntp_us={} rtp={rtp} clock={} packets={packets} octets={octets}",stream.label(),index+1,self.arrived(),report.ntp_us,stream.clock_hz());
+ }
+ // 还在等主机的同步报告：先攒着，不写给 ffmpeg
+ fn hold(&mut self,track:u8,sample:Sample<'_>)->Result<()>{
+  let arrived=self.arrived();self.hold_since.get_or_insert(arrived);
+  self.pending_bytes+=sample.data.len();self.pending.push(Pending::at(track,sample,arrived));
+  if self.sync.is_complete()&&self.has_both_streams(){return self.release(Outcome::Aligned);}
+  if self.pending_bytes>=self.limits.hold_bytes{return self.release(Outcome::Unaligned("overflow"));}
+  if self.has_waited_too_long(){return self.release(Outcome::Unaligned("timeout"));}
+  Ok(())
+ }
+ // 不再等了：定下两条流时间轴的起点，把攒着的写出去
+ fn release(&mut self,outcome:Outcome)->Result<()>{
+  let (outcome,shift_us)=self.anchor_streams(outcome);self.sync.finish(outcome==Outcome::Aligned);
+  self.log_release(&outcome,shift_us);
+  self.is_replaying=true;let result=self.replay();self.is_replaying=false;result
+ }
+ // 画面时间轴的起点和原来一样：第一帧收齐的时刻。声音的起点在按报告对齐时由报告算，算不出来或者离谱就不采用
+ fn anchor_streams(&mut self,outcome:Outcome)->(Outcome,i64){
+  let (video,audio)=(first_of(&self.pending,VIDEO_TRACK),first_of(&self.pending,AUDIO_TRACK));
+  if let Some(video)=video{self.video_clock.anchor(video.time,video.arrived);}
+  let Some(audio)=audio else{return (if outcome==Outcome::Aligned{Outcome::Unaligned("no_audio")}else{outcome},0);};
+  let by_arrival=audio.arrived as i64;let (outcome,out)=self.audio_anchor(outcome,video,audio,by_arrival);
+  self.audio_clock.anchor(audio.time,out as u64);(outcome,out-by_arrival)
+ }
+ fn audio_anchor(&self,outcome:Outcome,video:Option<&Pending>,audio:&Pending,by_arrival:i64)->(Outcome,i64){
+  if outcome!=Outcome::Aligned{return (outcome,by_arrival);}
+  let Some(video)=video else{return (Outcome::Unaligned("no_video"),by_arrival);};
+  let anchor=Anchor{source_us:video.time,out_us:video.arrived as i64};
+  let Some(start)=self.sync.audio_start(anchor,audio.time)else{return (Outcome::Unaligned("incomplete"),by_arrival);};
+  // 报告算出的起点不能是负数，也不能离按到达时刻定的太远
+  let is_plausible=start>=0&&(start-by_arrival).abs()<=SYNC_TRUST_US;
+  if is_plausible{(Outcome::Aligned,start)}else{(Outcome::Unaligned("implausible"),by_arrival)}
+ }
+ fn log_release(&self,outcome:&Outcome,shift_us:i64){
+  let frames=self.pending.len();let wait_us=self.hold_since.map_or(0,|since|self.arrived().saturating_sub(since));
+  match outcome{
+   Outcome::Aligned=>crate::log!("SYNC_ALIGNED wait_us={wait_us} shift_us={shift_us} held_frames={frames} held_bytes={}",self.pending_bytes),
+   Outcome::Unaligned(reason)=>crate::log!("SYNC_FALLBACK reason={reason} shift_us={shift_us} wait_us={wait_us} held_frames={frames} held_bytes={}",self.pending_bytes),
+  }
+ }
+ // 把攒着的按到达的先后依次写出。不按时间戳重排：主机重新配置编码器以后时间戳从头数，重排会把帧序打乱。
+ // 画面开始之前到的声音由原来的排队逻辑接住，写在第一帧画面的前面
+ fn replay(&mut self)->Result<()>{
+  let pending=std::mem::take(&mut self.pending);self.pending_bytes=0;
+  for p in pending{if p.track==VIDEO_TRACK{self.emit_video(p)?;}else{self.emit_audio(p)?;}}
+  Ok(())
+ }
+ fn emit_video(&mut self,p:Pending)->Result<()>{
+  let pts=self.video_clock.timestamp(p.time,p.arrived);let units=nals(&p.data);let key=p.is_keyframe||units.iter().any(|n|n[0]&31==5);
+  for n in &units{match n[0]&31{7=>{if self.ready{self.check_sps_change(n)?;}self.sps=n.to_vec();},8=>self.pps=n.to_vec(),_=>{}}}
+  if frame_decision(p.is_contiguous,key,self.await_key)==FrameDecision::WaitForKey{
+   if !self.await_key{crate::log!("VIDEO_FRAME_DROPPED key={key} reason={}",if p.is_contiguous{"awaiting_key"}else{"incomplete"});}
+   self.await_key=true;return Ok(());}
+  if self.sps.is_empty()||self.pps.is_empty(){return Ok(());}
+  if !self.ready{self.header()?;while let Some((t,b))=self.queued_audio.pop_front(){self.block(AUDIO_TRACK,t,true,&b)?;}}
+  self.await_key=false;let mut frame=Vec::with_capacity(p.data.len());for nal in units{frame.extend_from_slice(&(nal.len()as u32).to_be_bytes());frame.extend_from_slice(nal);}
+  self.block(VIDEO_TRACK,pts,key,&frame)?;self.video_frames+=1;#[cfg(test)] self.note(p.track,p.time,p.arrived,pts);Ok(())
+ }
+ fn emit_audio(&mut self,p:Pending)->Result<()>{
+  let pts=self.audio_clock.timestamp(p.time,p.arrived);
+  if self.ready{self.block(AUDIO_TRACK,pts,true,&p.data)?;}else{self.queue_audio(pts,&p.data);}
+  self.audio_packets+=1;#[cfg(test)] self.note(p.track,p.time,p.arrived,pts);Ok(())
+ }
+ // 画面还没开始时声音先攒着。回放攒下的那一段时不丢：那正是要对齐的数据
+ fn queue_audio(&mut self,pts:u64,data:&[u8]){
+  if !self.is_replaying&&self.queued_audio.len()>=QUEUED_AUDIO_LIMIT{self.queued_audio.pop_front();}
+  self.queued_audio.push_back((pts,data.to_vec()));
+ }
+ #[cfg(test)]
+ fn note(&mut self,track:u8,time:u64,arrived:u64,pts:u64){self.stamps.push(Stamp{track,time,arrived_ms:arrived/1000,out_ms:pts});}
  // 开始录像：从下一个视频关键帧起，收到的画面另外存成 dir 里的一个文件。
  // 画面要已经开始；上一段还没存完时先不开新的
  pub fn start_recording(&mut self,dir:&Path)->Result<(),StartFailure>{
@@ -186,10 +298,18 @@ impl MediaRelay{
   self.stop_recording(StopReason::SessionEnded);
   if let Some(recording)=self.tape.recording.as_mut(){recording.wait(SHUTDOWN_FINALIZE_WAIT);}
  }
- pub fn tick(&mut self)->Result<()>{if let Some(status)=self.child.try_wait()?{bail!("FFmpeg relay exited: {status}");}Ok(())}
+ pub fn tick(&mut self)->Result<()>{
+  if let Some(status)=self.child.try_wait()?{bail!("FFmpeg relay exited: {status}");}
+  // 媒体停下来的时候也要能结束等待，不然攒着的一直写不出去
+  if self.is_holding()&&self.has_waited_too_long(){self.release(Outcome::Unaligned("timeout"))?;}
+  Ok(())
+ }
  // 正常收尾：关掉输入，让 ffmpeg 把手里的数据写完再退出。测试用它拿到完整的输出文件
  #[cfg(test)]
- fn finish(&mut self){if let Some(pipe)=self.pipe.as_mut(){let _=pipe.flush();}self.pipe=None;let _=self.child.wait();}
+ fn finish(&mut self){
+  if self.is_holding(){let _=self.release(Outcome::Unaligned("finish"));}
+  if let Some(pipe)=self.pipe.as_mut(){let _=pipe.flush();}self.pipe=None;let _=self.child.wait();
+ }
 }
 impl Drop for MediaRelay{fn drop(&mut self){self.finish_recording();if let Some(pipe)=self.pipe.as_mut(){let _=pipe.flush();}let _=self.child.kill();let _=self.child.wait();}}
 
@@ -309,8 +429,8 @@ mod tests {
    relay.tick().expect("ffmpeg 不应退出");
    time+=33_333;
   }
-  let written=relay.video_frames as usize;
   relay.finish();
+  let written=relay.video_frames as usize;
   let video=count_decoded(&out,"v:0");
   let audio=count_decoded(&out,"a:0");
   let logs=std::fs::read_to_string(dir.join("ffmpeg.log")).unwrap_or_default();
@@ -380,7 +500,8 @@ mod tests {
   let _=std::fs::remove_dir_all(&dir);let tapes=dir.join("recordings");std::fs::create_dir_all(&dir).unwrap();
   unsafe{std::env::set_var("STATE_DIR",&dir);}
   let out=dir.join("out.flv");
-  let mut relay=MediaRelay::new(out.to_str().unwrap()).unwrap();
+  // 不等主机的同步报告，画面一到就开始：这里测的是串流进行中录像
+  let mut relay=MediaRelay::with_limits(out.to_str().unwrap(),Limits{wait_us:0,..Limits::default()}).unwrap();
   assert_eq!(relay.start_recording(&tapes),Err(StartFailure::NotReady),"画面还没开始时录不了");
   let video=frames(&encode("320x180",false));let tone=hex_bytes(TONE_PACKET_HEX);let mut time=0u64;
   for (index,frame) in video.iter().enumerate(){
@@ -412,7 +533,7 @@ mod tests {
   let _=std::fs::remove_dir_all(&dir);let tapes=dir.join("recordings");std::fs::create_dir_all(&dir).unwrap();
   unsafe{std::env::set_var("STATE_DIR",&dir);}
   let out=dir.join("out.flv");
-  let mut relay=MediaRelay::new(out.to_str().unwrap()).unwrap();
+  let mut relay=MediaRelay::with_limits(out.to_str().unwrap(),Limits{wait_us:0,..Limits::default()}).unwrap();
   let video=frames(&encode("320x180",false));let tone=hex_bytes(TONE_PACKET_HEX);let mut time=0u64;
   for (index,frame) in video.iter().enumerate(){
    if index==300{relay.start_recording(&tapes).unwrap();}
@@ -424,5 +545,243 @@ mod tests {
   assert_eq!(saved.len(),1,"丢下分发链路时录像应该已经收尾：{saved:?}");
   assert_eq!(count_decoded(&tapes.join(&saved[0].name),"v:0"),100);
   let _=std::fs::remove_dir_all(&dir);
+ }
+ // 时间轴的起点可以由外部定：定了以后不再看到达时刻；没定时按到达时刻推算
+ #[test]
+ fn clock_starts_where_it_is_anchored(){
+  let mut clock=Clock::default();clock.anchor(1_000_000,2_000_000);
+  assert_eq!(clock.timestamp(1_000_000,9_000_000),2000,"到达时刻不再决定起点");
+  assert_eq!(clock.timestamp(1_500_000,0),2500);
+  assert_eq!(Limits::default(),Limits{wait_us:6_000_000,hold_bytes:64*1024*1024});
+ }
+ // ---- 按主机的同步报告对齐 ----
+ // 睡到 start 之后 at_us 微秒。回放真机上记下的到达时刻用
+ fn sleep_until(start:Instant,at_us:u64){
+  let deadline=start+std::time::Duration::from_micros(at_us);let now=Instant::now();if deadline>now{std::thread::sleep(deadline-now);}
+ }
+ // 开一个等着同步报告的分发链路，数据目录和输出文件都在临时目录里
+ fn waiting_relay(tag:&str,wait_us:u64,hold_bytes:usize)->(std::path::PathBuf,MediaRelay){
+  let _env=ENV_LOCK.lock().unwrap();
+  let dir=std::env::temp_dir().join(format!("xsx-relay-{tag}-{}",std::process::id()));let _=std::fs::remove_dir_all(&dir);std::fs::create_dir_all(&dir).unwrap();
+  unsafe{std::env::set_var("STATE_DIR",&dir);}
+  let out=dir.join("out.flv");
+  let relay=MediaRelay::with_limits(out.to_str().unwrap(),Limits{wait_us,hold_bytes}).unwrap();(dir,relay)
+ }
+ // 一帧（一个包）的数据，源时间戳是 time
+ fn packet<'a>(data:&'a [u8],time:u64,is_keyframe:bool)->Sample<'a>{Sample{data,time,is_contiguous:true,is_keyframe}}
+ // 主机的同步报告：主机时钟走到 ntp_us 时，这种流的时间戳折合 rtp_us 微秒（里面换算成这种流的刻度）
+ fn report(relay:&mut MediaRelay,stream:Stream,ntp_us:u64,rtp_us:u64){
+  let ntp=SystemTime::UNIX_EPOCH+std::time::Duration::from_micros(ntp_us);
+  relay.sync_report(stream,ntp,rtp_us*stream.clock_hz()/1_000_000,if stream==Stream::Video{11}else{22},1,1).unwrap();
+ }
+ // 输出文件里某一路流的第一个包的时间戳（秒）
+ fn first_pts(out:&std::path::Path,stream:&str)->f64{
+  let probe=Command::new(crate::recorder::ffprobe_path()).args(["-v","error","-select_streams",stream,"-show_entries","packet=pts_time","-of","csv=p=0"]).arg(out).output().expect("运行 ffprobe");
+  // 音频的第一个包带着编码器的延迟，时间是负的（AAC 1024 个采样，约 21 毫秒），行尾还可能多一个逗号
+  String::from_utf8_lossy(&probe.stdout).lines().next().and_then(|line|line.trim().trim_end_matches(',').parse().ok()).unwrap_or(f64::NAN)
+ }
+ // 某一路流写出去的包的输出时间戳（毫秒）
+ fn outs(relay:&MediaRelay,track:u8)->Vec<u64>{relay.stamps.iter().filter(|s|s.track==track).map(|s|s.out_ms).collect()}
+ // 某一路流写出去的第一个包：它的输出时间戳应当等于它到达的时刻（毫秒）
+ fn starts_at_arrival(relay:&MediaRelay,track:u8){
+  let first=relay.stamps.iter().find(|s|s.track==track).expect("这一路应该写出过东西");
+  assert_eq!(first.out_ms,first.arrived_ms,"按到达的时刻定起点");
+ }
+ const MS:u64=1000;
+ // 真机上记过的情形（会话 1）：画面先到 3 帧就停住，过一会儿画面和声音一起到；声音的首包和画面首帧其实是同一时刻的内容。
+ // 老办法按到达时刻定起点，声音被放到 300 毫秒之后；两种流的同步报告到了以后，声音回到画面首帧那里
+ #[test] #[ignore="需要系统里有 ffmpeg"]
+ fn waits_for_both_reports_then_starts_with_audio_aligned(){
+  let video=frames(&encode("320x180",false));let tone=hex_bytes(TONE_PACKET_HEX);let (key,plain)=(&video[0],&video[1]);
+  let (dir,mut relay)=waiting_relay("sync-align",3*MS*MS,usize::MAX);let start=relay.started;
+  // 两种流的时间戳各数各的：画面从 10 秒起，声音从 80 秒起
+  for (index,frame) in [key.as_slice(),plain,plain].iter().enumerate(){
+   sleep_until(start,index as u64*33_333);relay.video(packet(frame,10*MS*MS+index as u64*33_333,has_idr(frame))).unwrap();
+  }
+  assert_eq!(relay.video_frames,0,"等同步报告期间不写给 ffmpeg");
+  assert_eq!(relay.start_recording(&dir.join("recordings")),Err(StartFailure::NotReady),"等待期间画面还没开始，录不了");
+  sleep_until(start,300_000);
+  relay.audio(packet(&tone,80*MS*MS,false)).unwrap();relay.video(packet(key,10_100_000,has_idr(key))).unwrap();
+  assert_eq!(relay.video_frames,0,"报告还没到齐，继续等");
+  // 两份报告都说：主机时钟走到 12 秒（相对某个基准）时，自己的时间戳是「开头 + 2 秒」
+  report(&mut relay,Stream::Video,12*MS*MS,12*MS*MS);
+  assert_eq!(relay.video_frames,0,"只有画面的报告还不够");
+  report(&mut relay,Stream::Audio,12*MS*MS,82*MS*MS);
+  assert_audio_starts_next_to_the_first_frame(&relay);
+  keep_streaming(&mut relay,start,plain,&tone);
+  relay.finish();
+  let out=dir.join("out.flv");
+  assert_eq!(count_decoded(&out,"v:0"),34,"输出里的视频帧数不对");
+  assert!(count_decoded(&out,"a:0")>=30,"输出里的音频太少");
+  let _=std::fs::remove_dir_all(&dir);
+ }
+ // 对齐以后：攒下的都写出去了，声音首包的时间戳挨着画面首帧，画面首帧的时间戳还是它到达的时刻
+ fn assert_audio_starts_next_to_the_first_frame(relay:&MediaRelay){
+  assert_eq!(relay.sync.state(),State::Aligned);
+  assert_eq!(relay.video_frames,4,"攒下的 4 帧都写出去了");
+  let (video_out,audio_out)=(outs(relay,VIDEO_TRACK),outs(relay,AUDIO_TRACK));
+  assert!(video_out[0]<=5,"画面首帧的时间戳还是它到达的时刻：{video_out:?}");
+  assert!(audio_out[0].abs_diff(video_out[0])<=1,"声音首包要放在画面首帧的旁边，不是 300 毫秒之后：{audio_out:?}  {:?}",relay.stamps.iter().find(|s|s.track==AUDIO_TRACK));
+  assert_eq!(video_out[3],video_out[0]+100,"后来的那一帧按源时间戳排在首帧之后 100 毫秒");
+ }
+ // 对齐以后照常串流：声音每 20 毫秒一包（这里是每 40 毫秒），画面每 33 毫秒一帧，到达和内容一致
+ fn keep_streaming(relay:&mut MediaRelay,start:Instant,plain:&[u8],tone:&[u8]){
+  for step in 0..30u64{
+   sleep_until(start,400_000+step*33_333);
+   relay.audio(packet(tone,80_200_000+step*40_000,false)).unwrap();relay.video(packet(plain,10_200_000+step*33_333,false)).unwrap();relay.tick().unwrap();
+  }
+ }
+ // 等不到报告：过了时限就按老办法出流，时间戳和原来一样是到达的时刻
+ #[test] #[ignore="需要系统里有 ffmpeg"]
+ fn gives_up_after_the_wait_and_starts_as_before(){
+  let video=frames(&encode("320x180",false));let tone=hex_bytes(TONE_PACKET_HEX);let (key,plain)=(&video[0],&video[1]);
+  let (dir,mut relay)=waiting_relay("sync-timeout",200*MS,usize::MAX);let start=relay.started;
+  relay.video(packet(key,10*MS*MS,has_idr(key))).unwrap();assert_eq!(relay.video_frames,0);
+  sleep_until(start,100_000);relay.audio(packet(&tone,80*MS*MS,false)).unwrap();
+  sleep_until(start,250_000);relay.video(packet(plain,10_250_000,false)).unwrap();
+  assert_eq!(relay.sync.state(),State::Unaligned);
+  assert_eq!(relay.video_frames,2,"过了时限，攒下的要写出去");
+  starts_at_arrival(&relay,AUDIO_TRACK);starts_at_arrival(&relay,VIDEO_TRACK);
+  // 等待结束后再来的报告不再改变时间轴
+  report(&mut relay,Stream::Video,12*MS*MS,12*MS*MS);report(&mut relay,Stream::Audio,12*MS*MS,82*MS*MS);
+  assert_eq!(relay.sync.state(),State::Unaligned);
+  relay.finish();
+  assert_eq!(count_decoded(&dir.join("out.flv"),"v:0"),2);
+  let _=std::fs::remove_dir_all(&dir);
+ }
+ // 等待期间媒体停住了：定时检查也要能结束等待，不然攒着的一直写不出去
+ #[test] #[ignore="需要系统里有 ffmpeg"]
+ fn a_pause_does_not_strand_the_held_data(){
+  let video=frames(&encode("320x180",false));let key=&video[0];
+  let (dir,mut relay)=waiting_relay("sync-pause",200*MS,usize::MAX);
+  relay.video(packet(key,10*MS*MS,has_idr(key))).unwrap();assert_eq!(relay.video_frames,0);
+  std::thread::sleep(std::time::Duration::from_millis(260));relay.tick().unwrap();
+  assert_eq!(relay.video_frames,1,"没有新数据也要按时结束等待");
+  relay.finish();let _=std::fs::remove_dir_all(&dir);
+ }
+ // 攒下的数据太多就不等了
+ #[test] #[ignore="需要系统里有 ffmpeg"]
+ fn stops_waiting_when_too_much_is_held(){
+  let video=frames(&encode("320x180",false));let key=&video[0];
+  let (dir,mut relay)=waiting_relay("sync-overflow",10*MS*MS,1_000);
+  relay.video(packet(key,10*MS*MS,has_idr(key))).unwrap();
+  assert_eq!((relay.sync.state(),relay.video_frames),(State::Unaligned,1));
+  relay.finish();let _=std::fs::remove_dir_all(&dir);
+ }
+ // 报告算出的声音起点离谱（这里差了 30 秒）：不采用，按老办法
+ #[test] #[ignore="需要系统里有 ffmpeg"]
+ fn an_implausible_report_is_not_used(){
+  let video=frames(&encode("320x180",false));let tone=hex_bytes(TONE_PACKET_HEX);let key=&video[0];
+  let (dir,mut relay)=waiting_relay("sync-implausible",3*MS*MS,usize::MAX);let start=relay.started;
+  relay.video(packet(key,10*MS*MS,has_idr(key))).unwrap();
+  sleep_until(start,50_000);relay.audio(packet(&tone,80*MS*MS,false)).unwrap();
+  // 同一主机时刻下，声音的时间戳比画面晚 30 秒
+  report(&mut relay,Stream::Video,12*MS*MS,12*MS*MS);report(&mut relay,Stream::Audio,12*MS*MS,82*MS*MS-30*MS*MS);
+  assert_eq!(relay.sync.state(),State::Unaligned);
+  starts_at_arrival(&relay,AUDIO_TRACK);
+  relay.finish();let _=std::fs::remove_dir_all(&dir);
+ }
+ // 对齐以后再录像：文件开头声音和画面在一起
+ #[test] #[ignore="需要系统里有 ffmpeg"]
+ fn a_recording_started_after_alignment_begins_in_sync(){
+  let video=frames(&encode("320x180",false));let tone=hex_bytes(TONE_PACKET_HEX);let (key,plain)=(&video[0],&video[1]);
+  let (dir,mut relay)=waiting_relay("sync-tape",3*MS*MS,usize::MAX);let tapes=dir.join("recordings");
+  relay.video(packet(key,10*MS*MS,has_idr(key))).unwrap();relay.audio(packet(&tone,80*MS*MS,false)).unwrap();
+  report(&mut relay,Stream::Video,12*MS*MS,12*MS*MS);report(&mut relay,Stream::Audio,12*MS*MS,82*MS*MS);
+  assert_eq!(relay.sync.state(),State::Aligned);
+  relay.start_recording(&tapes).unwrap();assert!(relay.is_recording(),"回放以后画面已经开始，可以录了");
+  // 每 30 帧一个关键帧：第 30 帧之前点的开始，录像从那一帧起
+  for step in 0..60u64{let frame=if step%30==0{key}else{plain};feed_time(&mut relay,frame,&tone,10*MS*MS+step*33_333,80*MS*MS+step*40_000);}
+  let name=relay.recording_name().unwrap().to_owned();assert!(relay.stop_recording(StopReason::User));
+  assert_eq!(recorded(&mut relay).error,None);
+  let saved=tapes.join(&name);
+  let (video_first,audio_first)=(first_pts(&saved,"v:0"),first_pts(&saved,"a:0"));
+  assert!(video_first<=0.05,"录像开头不该有一段只有声音：画面 {video_first}，声音 {audio_first}");
+  relay.finish();let _=std::fs::remove_dir_all(&dir);
+ }
+ // 喂一帧画面和一个声音包，各自的源时间戳分开给
+ fn feed_time(relay:&mut MediaRelay,frame:&[u8],tone:&[u8],video_time:u64,audio_time:u64){
+  relay.audio(packet(tone,audio_time,false)).unwrap();relay.video(packet(frame,video_time,has_idr(frame))).unwrap();relay.tick().expect("ffmpeg 不应退出");
+ }
+ // ---- 回放真机上记下来的会话 ----
+ // 一帧（一个包）什么时候到、主机给它的时间戳是多少
+ #[derive(Clone,Copy,Debug)]
+ struct Arrival{done_us:u64,source_us:u64,is_keyframe:bool,is_contiguous:bool}
+ // 诊断版在真机上记下的一个会话的开头：两种流每个包的到达时刻，加上主机的同步报告
+ struct Recorded{video:Vec<Arrival>,audio:Vec<Arrival>,reports:Vec<(u64,Stream,i64,u64,u64,u64,u64)>,until_us:u64}
+ // 解析只含 MEDIA_PROBE、SYNC_REPORT 行的日志，按会话分开
+ fn recorded_sessions(text:&str)->Vec<Recorded>{
+  let mut sessions:Vec<Recorded>=vec![];
+  for line in text.lines(){
+   let fields:std::collections::HashMap<&str,&str>=line.split(' ').skip(1).filter_map(|part|part.split_once('=')).collect();
+   let number=|name:&str|fields.get(name).and_then(|value|value.parse().ok()).unwrap_or(0);
+   let arrival=||Arrival{done_us:number("done_us"),source_us:number("source_us"),is_keyframe:fields.get("key")==Some(&"true"),is_contiguous:fields.get("complete")==Some(&"true")};
+   match line.split(' ').next(){
+    Some("MEDIA_PROBE") if fields["kind"]=="clock"=>sessions.push(Recorded{video:vec![],audio:vec![],reports:vec![],until_us:0}),
+    Some("MEDIA_PROBE") if sessions.is_empty()=>{}
+    Some("MEDIA_PROBE")=>{let arrival=arrival();if fields["kind"]=="video"{sessions.last_mut().unwrap().video.push(arrival);}else{sessions.last_mut().unwrap().audio.push(arrival);}},
+    Some("SYNC_REPORT") if sessions.is_empty()=>{}
+    Some("SYNC_REPORT")=>{let stream=if fields["kind"]=="video"{Stream::Video}else{Stream::Audio};
+     sessions.last_mut().unwrap().reports.push((number("at_us"),stream,number("ntp_us") as i64,number("rtp"),number("ssrc"),number("packets"),number("octets")));},
+    _=>{}
+   }
+  }
+  // 回放到最后一份报告之后 1.5 秒为止，不超过等待的上限
+  for session in &mut sessions{session.until_us=session.reports.iter().map(|report|report.0).max().unwrap_or(0).saturating_add(1_500_000).min(5_900_000);}
+  sessions
+ }
+ // 按记下的到达时刻把一个会话重演一遍，画面用合成帧代替（只看得出是不是关键帧），声音用测试音频包
+ fn reenact(relay:&mut MediaRelay,session:&Recorded,key:&[u8],plain:&[u8],tone:&[u8]){
+  let start=Instant::now();
+  let mut events:Vec<(u64,u8,usize)>=vec![];
+  // 0 画面、1 声音、2 报告
+  events.extend(session.video.iter().enumerate().filter(|(_,a)|a.done_us<=session.until_us).map(|(index,a)|(a.done_us,0,index)));
+  events.extend(session.audio.iter().enumerate().filter(|(_,a)|a.done_us<=session.until_us).map(|(index,a)|(a.done_us,1,index)));
+  events.extend(session.reports.iter().filter(|report|report.0<=session.until_us).enumerate().map(|(index,report)|(report.0,2,index)));
+  events.sort();
+  for (done_us,kind,index) in events{
+   sleep_until(start,done_us);
+   match kind{
+    0=>{let a=session.video[index];let frame=if a.is_keyframe{key}else{plain};relay.video(Sample{data:frame,time:a.source_us,is_contiguous:a.is_contiguous,is_keyframe:a.is_keyframe}).unwrap();}
+    1=>{let a=session.audio[index];relay.audio(Sample{data:tone,time:a.source_us,is_contiguous:a.is_contiguous,is_keyframe:false}).unwrap();}
+    _=>{let (..,stream,ntp_us,rtp,ssrc,packets,octets)=session.reports[index];relay.sync_report(stream,SystemTime::UNIX_EPOCH+std::time::Duration::from_micros(ntp_us.max(0) as u64),rtp,ssrc as u32,packets as u32,octets as u32).unwrap();}
+   }
+   relay.tick().unwrap();
+  }
+ }
+ // 写出去的时间戳和主机时钟对不对得上：两种流各算「输出时间戳 − 主机时钟」的中位数，再相减。
+ // 正数表示声音比画面早（毫秒）。主机时钟按这个会话每种流的第一份报告换算
+ fn skew_ms(relay:&MediaRelay,session:&Recorded)->f64{
+  let median_out_minus_host=|stream:Stream|->Option<f64>{
+   let report=session.reports.iter().find(|report|report.1==stream)?;let track=if stream==Stream::Video{VIDEO_TRACK}else{AUDIO_TRACK};
+   let mut values:Vec<f64>=relay.stamps.iter().filter(|stamp|stamp.track==track).map(|stamp|{
+    let host_us=report.2 as f64+(stamp.time as f64-report.3 as f64*1_000_000.0/stream.clock_hz() as f64);stamp.out_ms as f64*1000.0-host_us}).collect();
+   values.sort_by(f64::total_cmp);values.get(values.len()/2).copied()
+  };
+  match (median_out_minus_host(Stream::Video),median_out_minus_host(Stream::Audio)){(Some(video),Some(audio))=>(video-audio)/1000.0,_=>f64::NAN}
+ }
+ // 真机上记下的每个会话开头都重演两遍。老办法（不等报告）要能复现当时量到的偏差，
+ // 证明这个测试测得到问题；按报告对齐以后，两种流的时间戳都要落在主机时钟上
+ #[test] #[ignore="需要系统里有 ffmpeg 和 XSX_SYNC_REPLAY 指向的记录"]
+ fn recorded_sessions_start_in_sync(){
+  let Ok(path)=std::env::var("XSX_SYNC_REPLAY")else{eprintln!("没有设置 XSX_SYNC_REPLAY，跳过");return;};
+  let sessions=recorded_sessions(&std::fs::read_to_string(&path).expect("读记录"));
+  assert!(sessions.len()>=2,"记录里至少要有两个会话：{path}");
+  let video=frames(&encode("320x180",false));let tone=hex_bytes(TONE_PACKET_HEX);let (key,plain)=(&video[0],&video[1]);
+  let mut before=vec![];let mut after=vec![];
+  for (index,session) in sessions.iter().enumerate(){
+   assert!(session.reports.iter().any(|report|report.1==Stream::Video)&&session.reports.iter().any(|report|report.1==Stream::Audio),"会话 {} 缺同步报告",index+1);
+   let (old_dir,mut old)=waiting_relay(&format!("sync-old-{index}"),0,usize::MAX);reenact(&mut old,session,key,plain,&tone);old.finish();
+   let (new_dir,mut new)=waiting_relay(&format!("sync-new-{index}"),Limits::default().wait_us,usize::MAX);reenact(&mut new,session,key,plain,&tone);
+   assert_eq!(new.sync.state(),State::Aligned,"会话 {} 应该等到两种流的报告并按报告对齐",index+1);new.finish();
+   before.push(skew_ms(&old,session));after.push(skew_ms(&new,session));
+   let _=std::fs::remove_dir_all(&old_dir);let _=std::fs::remove_dir_all(&new_dir);
+   eprintln!("会话 {}：老办法 {:+.1} 毫秒，按报告对齐 {:+.1} 毫秒（正数表示声音比画面早）",index+1,before[index],after[index]);
+  }
+  // 8 个会话里有 2 个开头停了几秒：老办法下声音晚了 3.4 秒和 3.7 秒
+  let far_off=before.iter().filter(|skew|**skew< -3_000.0).count();
+  assert!(far_off>=2,"老办法应该至少有两个会话声音晚上好几秒，实际 {before:?}");
+  assert!(before.iter().any(|skew|*skew>15.0),"老办法应该能看到几十毫秒的偏差，实际 {before:?}");
+  for (index,skew) in after.iter().enumerate(){assert!(skew.abs()<=25.0,"会话 {} 对齐以后声音和画面还差 {skew:+.1} 毫秒：{after:?}",index+1);}
  }
 }

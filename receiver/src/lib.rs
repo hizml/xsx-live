@@ -2,7 +2,7 @@ pub mod auth;
 pub mod error;
 pub mod xhome;
 pub mod presence;
-pub mod probe;
+pub mod sync;
 pub mod rtc { pub mod protocol; pub mod input; }
 pub mod relay;
 pub mod recorder;
