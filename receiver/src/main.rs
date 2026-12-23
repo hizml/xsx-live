@@ -48,7 +48,8 @@ fn release_pad(rtc:&mut Rtc,control:Option<ChannelId>){
  let mut removed=protocol::gamepad_changed();removed.was_added=false;write_dc(rtc,control,&removed);
 }
 // PadPulse 管「动一下虚拟手柄」的两件事：握手后的问候，以及空闲警告后的微脉冲。
-// 每个动作都是 注册 → 等一个 tick → 发帧 → 松开，一步一个 tick，做完就把玩家位还给主机
+// 每个动作都是 注册 → 等一个 tick → 发帧 → 松开，一步一个 tick，做完就把玩家位还给主机。
+// 两个动作都不在主机上留下虚拟手柄：物理手柄关了再开、或者有人回来接着玩时，它拿得回自己的位置
 const HELLO_FRAMES:u8=2;
 // 空闲保活。主机约 10 分钟收不到任何手柄输入会发 WarningForBeingIdle，120 秒后以 KickForBeingIdle 结束会话。
 // 中立输入（什么都没按）不能重置这个计时器；微软官方网页客户端的做法是把左摇杆推到 12.5%、几十毫秒后
@@ -59,10 +60,6 @@ const IDLE_REPEAT:Duration=Duration::from_secs(30);
 // 警告之后这么长时间之内允许重复推。窗口收得和重复间隔一样长，等于每轮警告只推一次
 // （用户定的：提示弹多了烦）。主机给的倒计时是 120 秒，实测推一次就够挡住
 const IDLE_WINDOW:Duration=Duration::from_secs(30);
-// 挂机保活把虚拟手柄保持注册（整个挂机段只注册一次，不反复进出主机的设备列表）。
-// 距上次微脉冲超过这么久还没来新的一轮警告，多半是有人回来玩了（本地输入同样会顶掉警告），
-// 这时释放虚拟手柄。新警告的实际间隔约 10 分钟，这里留 3 分钟余量
-const IDLE_ROUND_GAP:Duration=Duration::from_secs(780);
 const RECENTER_DELAY:Duration=Duration::from_millis(40);
 // 收包队列的上限：主循环每处理完一个包才取下一个，处理慢了包就积压在这里（用户态内存，
 // 不受内核那 200KB 左右的 UDP 缓冲限制）。30 Mbps 约 250 包/秒，16 万个包够撑十来分钟
@@ -80,10 +77,13 @@ const INBOUND_LOG_CHARS:usize=240;
 #[derive(Clone,PartialEq,Debug)]
 enum PadStep{None,Pulse}
 #[derive(Default)]
-struct PadPulse{settle:u8,neutral:u8,pulse:bool,release:bool,parked:bool,warned_at:Option<tokio::time::Instant>,last:Option<tokio::time::Instant>}
+struct PadPulse{settle:u8,neutral:u8,pulse:bool,release:bool,warned_at:Option<tokio::time::Instant>,last:Option<tokio::time::Instant>}
 impl PadPulse{
  // 握手完成后打个招呼：发两帧中立输入再松开
  fn hello(&mut self){self.neutral=HELLO_FRAMES;self.release=true;}
+ // 此刻主机上有没有这个虚拟手柄：刚注册、正在发帧、或者推完还没松开
+ #[cfg(test)]
+ fn holds_pad(&self)->bool{self.settle>0||self.pulse||self.release}
  fn on_idle_warning(&mut self,rtc:&mut Rtc,control:Option<ChannelId>){
   // 一轮只按第一次警告计时：主机会在几秒内连发几次警告，每次都重置起点会把第二次微脉冲放进窗口
   if self.warned_at.is_none(){self.warned_at=Some(tokio::time::Instant::now());}
@@ -92,10 +92,8 @@ impl PadPulse{
   if self.last.is_some_and(|t|t.elapsed()<IDLE_REPEAT){return;}
   self.reengage(rtc,control);
  }
- // 发微脉冲。手柄没在保持注册时先重新注册并等一个 tick 让注册生效；挂机保活的脉冲推完
- // 不再释放：保持注册到挂机结束（见 IDLE_ROUND_GAP）。开场问候推完照旧立即释放
+ // 发微脉冲。虚拟手柄不在时先注册并等一个 tick 让注册生效。一轮警告只注册这一次
  fn reengage(&mut self,rtc:&mut Rtc,control:Option<ChannelId>){
-  if self.parked{self.pulse=true;return;}
   if !self.release{write_dc(rtc,control,&protocol::gamepad_changed());self.settle=1;}
   self.pulse=true;
  }
@@ -113,12 +111,10 @@ impl PadPulse{
    self.neutral-=1;log!("PAD_HELLO frames_left={}",self.neutral);
   }else if self.pulse{
    send_gamepad(rtc,input,seq,&xsx_native::rtc::input::GamepadFrame::idle_pulse(),elapsed);
-   self.pulse=false;self.last=Some(tokio::time::Instant::now());
-   if !self.release{self.parked=true;}
+   self.pulse=false;self.last=Some(tokio::time::Instant::now());self.release=true;
    log!("PAD_IDLE_PULSE");return PadStep::Pulse;
-  }else if self.release{release_pad(rtc,control);self.release=false;self.parked=false;log!("PAD_RELEASED");}
+  }else if self.release{release_pad(rtc,control);self.release=false;log!("PAD_RELEASED");}
   else if self.in_warning_window(){self.reengage(rtc,control);}
-  else if self.parked&&self.last.is_some_and(|t|t.elapsed()>=IDLE_ROUND_GAP){self.release=true;}
   PadStep::None
  }
 }
@@ -842,12 +838,17 @@ mod tests {
   advance(&mut pad,1);
   assert!(!pad.release,"第三个 tick 应该松开手柄");
  }
+ // 走一步，记下这一步的动作和走完以后手柄还在不在
+ fn step(pad:&mut PadPulse)->(PadStep,bool){
+  let mut rtc=Rtc::new(Instant::now());let mut seq=0u32;let step=pad.tick(&mut rtc,None,None,&mut seq,Duration::ZERO);(step,pad.holds_pad())
+ }
  #[test]
- fn idle_warning_pulses_once_then_gives_the_pad_back(){
+ fn idle_warning_registers_pulses_once_then_gives_the_pad_back(){
   let mut pad=PadPulse::default();let mut rtc=Rtc::new(Instant::now());
+  assert!(!pad.holds_pad(),"平时没有虚拟手柄");
   pad.on_idle_warning(&mut rtc,None);
-  assert_eq!(advance(&mut pad,ACTION_TICKS),vec![PadStep::None,PadStep::Pulse,PadStep::None,PadStep::None]);
-  assert!(!pad.release,"微脉冲发完后手柄应该已经松开");
+  assert_eq!((0..ACTION_TICKS).map(|_|step(&mut pad)).collect::<Vec<_>>(),vec![(PadStep::None,true),(PadStep::Pulse,true),(PadStep::None,false),(PadStep::None,false)],
+   "注册并等一个 tick、推一下（回中帧跟着发，所以还注册着）、松开，之后一直松开着");
  }
  #[tokio::test(start_paused=true)]
  async fn pulses_once_per_warning_round(){
@@ -859,16 +860,15 @@ mod tests {
   tokio::time::advance(Duration::from_secs(1)).await;
   pad.on_idle_warning(&mut rtc,None);
   assert_eq!(advance(&mut pad,ACTION_TICKS),vec![PadStep::None,PadStep::Pulse,PadStep::None,PadStep::None]);
-  assert!(!pad.release);
-  assert!(pad.parked,"挂机期间保持注册，不反复进出设备列表");
+  assert!(!pad.holds_pad(),"推完就松开了");
   // 过了重复间隔也不再有第二次：窗口按第一次警告算，已经结束
   tokio::time::advance(Duration::from_secs(31)).await;
   assert_eq!(advance(&mut pad,ACTION_TICKS),vec![PadStep::None;ACTION_TICKS]);
   assert_eq!(pad.warned_at,None,"窗口已结束");
-  // 之后哪怕再过很久也不动，手柄仍保持注册
+  // 之后哪怕再过很久也不动：两轮警告之间主机上没有虚拟手柄
   tokio::time::advance(Duration::from_secs(600)).await;
   assert_eq!(advance(&mut pad,ACTION_TICKS),vec![PadStep::None;ACTION_TICKS]);
-  assert!(pad.parked);
+  assert!(!pad.holds_pad());
  }
  #[tokio::test(start_paused=true)]
  async fn a_new_warning_starts_a_new_round(){
@@ -876,19 +876,21 @@ mod tests {
   pad.on_idle_warning(&mut rtc,None);advance(&mut pad,ACTION_TICKS);
   tokio::time::advance(IDLE_WINDOW).await;advance(&mut pad,ACTION_TICKS);
   pad.on_idle_warning(&mut rtc,None);
-  assert!(pad.parked,"挂机中，新一轮不用重新注册");
-  assert_eq!(advance(&mut pad,ACTION_TICKS),vec![PadStep::Pulse,PadStep::None,PadStep::None,PadStep::None],"保持注册，直接推");
+  assert_eq!(pad.settle,1,"新一轮先注册虚拟手柄并等一个 tick");
+  assert_eq!(advance(&mut pad,ACTION_TICKS),vec![PadStep::None,PadStep::Pulse,PadStep::None,PadStep::None],"注册、推一下、松开");
+  assert!(!pad.holds_pad());
  }
 
  #[tokio::test(start_paused=true)]
- async fn releases_the_parked_pad_when_rounds_stop_coming(){
+ async fn the_pad_is_given_back_as_soon_as_each_nudge_is_done(){
   let mut pad=PadPulse::default();let mut rtc=Rtc::new(Instant::now());
-  pad.on_idle_warning(&mut rtc,None);advance(&mut pad,ACTION_TICKS);
-  assert!(pad.parked);
-  // 超过一轮的间隔没有新警告（多半是有人回来玩了）：释放，把设备位还回去
-  tokio::time::advance(IDLE_ROUND_GAP+Duration::from_secs(1)).await;
-  assert_eq!(advance(&mut pad,2),vec![PadStep::None,PadStep::None]);
-  assert!(!pad.parked&&!pad.release,"已释放");
+  // 挂机好几轮：每轮之间虚拟手柄都不在主机上，不管下一轮警告来不来
+  for _ in 0..3{
+   pad.on_idle_warning(&mut rtc,None);advance(&mut pad,ACTION_TICKS);
+   assert!(!pad.holds_pad(),"推完这一下就松开了");
+   tokio::time::advance(Duration::from_secs(610)).await;
+   assert!(!pad.holds_pad(),"两轮之间一直没有虚拟手柄");
+  }
  }
  #[tokio::test(start_paused=true)]
  async fn warnings_in_quick_succession_pulse_only_once(){
