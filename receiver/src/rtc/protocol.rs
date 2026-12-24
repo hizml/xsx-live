@@ -247,6 +247,16 @@ pub enum DisconnectReason {
     Other(String),
 }
 
+/// What the console is showing on the streamed screen, as told by the touch-control
+/// layout it pushes: a title has a layout of its own, system screens have none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TouchLayout {
+    /// showlayoutv2 with an empty layoutId: a system screen is on top of the title.
+    SystemScreen,
+    /// showtitledefault: back to the title's own layout, the title is in front again.
+    Title,
+}
+
 /// Typed variants of inbound data-channel messages.
 ///
 /// Covers the cases the TS routes explicitly; all others → Unknown.
@@ -261,6 +271,8 @@ pub enum InboundMsg {
     /// messages.ts: ServerDisconnectMessage / ServerDisconnectContent
     /// dataChannels.ts:305-328
     ServerDisconnect(DisconnectReason),
+    /// The console switched between the title and a system screen (touch-control layout).
+    TouchLayout(TouchLayout),
     /// Any other message — do NOT panic on unrecognized input.
     Unknown,
 }
@@ -272,6 +284,8 @@ pub enum InboundMsg {
 ///   - type == "TransactionStart"|"Message"
 ///     AND target includes "serverInitiatedDisconnect"
 ///     → ServerDisconnect(reason)
+///   - type == "Message" with a touchcontrols layout target
+///     → TouchLayout (system screen or title)
 ///   - anything else (or parse failure)              → Unknown
 ///
 /// dataChannels.ts:283-329 (handleJsonMessage)
@@ -344,7 +358,43 @@ pub fn parse_message(bytes: &[u8]) -> InboundMsg {
         }
     }
 
+    // ── Touch-control layout ───────────────────────────────────────────────────
+    if msg_type == "Message" {
+        let target = value
+            .get("target")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if let Some(layout) = touch_layout(target, &value) {
+            return InboundMsg::TouchLayout(layout);
+        }
+    }
+
     InboundMsg::Unknown
+}
+
+/// Which screen the console is showing, from a touch-control layout message.
+///
+/// showtitledefault puts the title's own layout back. showlayoutv2 carries its
+/// content as a JSON string holding the layoutId: empty means there is no title
+/// layout, i.e. a system screen is on top. Anything that cannot be read with
+/// certainty is not reported as a system screen.
+fn touch_layout(target: &str, value: &serde_json::Value) -> Option<TouchLayout> {
+    if target.ends_with("/touchcontrols/showtitledefault") {
+        return Some(TouchLayout::Title);
+    }
+    if !target.ends_with("/touchcontrols/showlayoutv2") {
+        return None;
+    }
+    let is_empty = value
+        .get("content")
+        .and_then(|v| v.as_str())
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+        .is_some_and(|inner| inner.get("layoutId").and_then(|v| v.as_str()) == Some(""));
+    if is_empty {
+        Some(TouchLayout::SystemScreen)
+    } else {
+        None
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -609,5 +659,43 @@ mod tests {
     #[test]
     fn parse_empty_bytes() {
         assert_eq!(parse_message(&[]), InboundMsg::Unknown);
+    }
+
+    // ── Touch-control layout ──────────────────────────────────────────────────
+
+    #[test]
+    fn empty_layout_means_a_system_screen() {
+        let json = br#"{"content":"{\"layoutId\":\"\"}","type":"Message","target":"/streaming/touchcontrols/showlayoutv2"}"#;
+        assert_eq!(parse_message(json), InboundMsg::TouchLayout(TouchLayout::SystemScreen));
+    }
+
+    #[test]
+    fn title_default_layout_means_back_to_the_title() {
+        let json = br#"{"content":"","type":"Message","target":"/streaming/touchcontrols/showtitledefault"}"#;
+        assert_eq!(parse_message(json), InboundMsg::TouchLayout(TouchLayout::Title));
+    }
+
+    #[test]
+    fn a_layout_with_an_id_is_not_a_system_screen() {
+        let json = br#"{"content":"{\"layoutId\":\"abc\"}","type":"Message","target":"/streaming/touchcontrols/showlayoutv2"}"#;
+        assert_eq!(parse_message(json), InboundMsg::Unknown);
+    }
+
+    #[test]
+    fn an_unreadable_layout_is_not_a_system_screen() {
+        let missing = br#"{"type":"Message","target":"/streaming/touchcontrols/showlayoutv2"}"#;
+        assert_eq!(parse_message(missing), InboundMsg::Unknown);
+        let not_json = br#"{"content":"oops","type":"Message","target":"/streaming/touchcontrols/showlayoutv2"}"#;
+        assert_eq!(parse_message(not_json), InboundMsg::Unknown);
+        let no_id = br#"{"content":"{}","type":"Message","target":"/streaming/touchcontrols/showlayoutv2"}"#;
+        assert_eq!(parse_message(no_id), InboundMsg::Unknown);
+    }
+
+    #[test]
+    fn layout_targets_are_matched_by_path() {
+        let other = br#"{"content":"","type":"Message","target":"/streaming/touchcontrols/showlayoutv2/extra"}"#;
+        assert_eq!(parse_message(other), InboundMsg::Unknown);
+        let wrong_type = br#"{"content":"","type":"TransactionStart","target":"/streaming/touchcontrols/showtitledefault"}"#;
+        assert_eq!(parse_message(wrong_type), InboundMsg::Unknown);
     }
 }

@@ -11,7 +11,7 @@ use tokio::net::UdpSocket;
 use xsx_native::relay::{MediaRelay,Sample};
 use xsx_native::recorder::{RecordCommand,RecordingError,RecordingState,StartFailure,StopReason};
 use xsx_native::sync::Stream;
-use xsx_native::{auth::XboxAuth,xhome::XHomeClient,rtc::protocol::{self,InboundMsg}};
+use xsx_native::{auth::XboxAuth,xhome::XHomeClient,rtc::protocol::{self,InboundMsg,TouchLayout}};
 // 收包任务：只管从套接字收包、塞进队列，别的不做。这样它几乎不会被阻塞，内核的接收缓冲区
 // 一直是空的，不会因为主循环处理慢而丢包。队列满了（主循环卡了很久）就丢掉新包并计数
 fn spawn_udp_reader(udp:Arc<UdpSocket>)->(tokio::sync::mpsc::Receiver<(Vec<u8>,SocketAddr)>,Arc<std::sync::atomic::AtomicU64>){
@@ -53,13 +53,17 @@ fn release_pad(rtc:&mut Rtc,control:Option<ChannelId>){
 const HELLO_FRAMES:u8=2;
 // 空闲保活。主机约 10 分钟收不到任何手柄输入会发 WarningForBeingIdle，120 秒后以 KickForBeingIdle 结束会话。
 // 中立输入（什么都没按）不能重置这个计时器；微软官方网页客户端的做法是把左摇杆推到 12.5%、几十毫秒后
-// 回中，会话管理器把它算作用户活动。这里照做：收到警告时推一次，半分钟后再推一次作为保险，之后没有新警告就停。
+// 回中，会话管理器把它算作用户活动。这里照做：收到警告时推一次，之后没有新警告就停。
 // 所以它只发生在「10 分钟没人碰手柄」之后，主机上有人在玩时不会推摇杆。
-// 官方客户端是之后一直每 30 秒重复；这里一轮只推两次，因为每推一次主机画面上会弹一次「正在远程游戏」
+// 官方客户端是之后一直每 30 秒重复；这里一轮只推一次，因为每推一次主机画面上可能弹一次「正在远程游戏」
 const IDLE_REPEAT:Duration=Duration::from_secs(30);
 // 警告之后这么长时间之内允许重复推。窗口收得和重复间隔一样长，等于每轮警告只推一次
 // （用户定的：提示弹多了烦）。主机给的倒计时是 120 秒，实测推一次就够挡住
 const IDLE_WINDOW:Duration=Duration::from_secs(30);
+// 主机发空闲警告时，有时会同时把一个系统界面盖到游戏上（游戏退到后面）。轻推能不能把这个界面关掉没有规律：
+// 关掉了会话就保住了，关不掉的话 120 秒后一定被踢。所以推完等一会儿，界面还在就再推，每轮最多补这么多次
+const IDLE_RETRY_SECONDS:Duration=Duration::from_secs(3);
+const IDLE_RETRIES:u8=2;
 const RECENTER_DELAY:Duration=Duration::from_millis(40);
 // 收包队列的上限：主循环每处理完一个包才取下一个，处理慢了包就积压在这里（用户态内存，
 // 不受内核那 200KB 左右的 UDP 缓冲限制）。30 Mbps 约 250 包/秒，16 万个包够撑十来分钟
@@ -77,7 +81,7 @@ const INBOUND_LOG_CHARS:usize=240;
 #[derive(Clone,PartialEq,Debug)]
 enum PadStep{None,Pulse}
 #[derive(Default)]
-struct PadPulse{settle:u8,neutral:u8,pulse:bool,release:bool,warned_at:Option<tokio::time::Instant>,last:Option<tokio::time::Instant>}
+struct PadPulse{settle:u8,neutral:u8,pulse:bool,release:bool,warned_at:Option<tokio::time::Instant>,last:Option<tokio::time::Instant>,system_screen:bool,retries_left:u8,recheck_at:Option<tokio::time::Instant>}
 impl PadPulse{
  // 握手完成后打个招呼：发两帧中立输入再松开
  fn hello(&mut self){self.neutral=HELLO_FRAMES;self.release=true;}
@@ -86,13 +90,20 @@ impl PadPulse{
  fn holds_pad(&self)->bool{self.settle>0||self.pulse||self.release}
  fn on_idle_warning(&mut self,rtc:&mut Rtc,control:Option<ChannelId>){
   // 一轮只按第一次警告计时：主机会在几秒内连发几次警告，每次都重置起点会把第二次微脉冲放进窗口
-  if self.warned_at.is_none(){self.warned_at=Some(tokio::time::Instant::now());}
+  let now=tokio::time::Instant::now();
+  if self.warned_at.is_none_or(|t|now-t>=IDLE_WINDOW){self.warned_at=Some(now);self.retries_left=IDLE_RETRIES;}
   // 距上一次微脉冲不满 30 秒就不再推：120 秒内有一次活动就够，
   // 而频繁推摇杆会干扰主机上正在玩的人。之后的重复交给 in_warning_window
   if self.last.is_some_and(|t|t.elapsed()<IDLE_REPEAT){return;}
   self.reengage(rtc,control);
  }
- // 发微脉冲。虚拟手柄不在时先注册并等一个 tick 让注册生效。一轮警告只注册这一次
+ // 主机报了现在屏幕上是什么：系统界面盖在游戏上，还是回到了游戏
+ fn on_touch_layout(&mut self,layout:TouchLayout){self.system_screen=layout==TouchLayout::SystemScreen;}
+ // 推完这么久系统界面还在，就该补推一次
+ fn needs_retry(&self,now:tokio::time::Instant)->bool{
+  self.retries_left>0&&self.system_screen&&self.recheck_at.is_some_and(|at|at<=now)
+ }
+ // 发微脉冲。虚拟手柄不在时先注册并等一个 tick 让注册生效。一次动作只注册这一次
  fn reengage(&mut self,rtc:&mut Rtc,control:Option<ChannelId>){
   if !self.release{write_dc(rtc,control,&protocol::gamepad_changed());self.settle=1;}
   self.pulse=true;
@@ -105,16 +116,18 @@ impl PadPulse{
   self.last.is_none_or(|t|t.elapsed()>=IDLE_REPEAT)
  }
  fn tick(&mut self,rtc:&mut Rtc,control:Option<ChannelId>,input:Option<ChannelId>,seq:&mut u32,elapsed:Duration)->PadStep{
+  let now=tokio::time::Instant::now();
   if self.settle>0{self.settle-=1;}
   else if self.neutral>0{
    send_gamepad(rtc,input,seq,&xsx_native::rtc::input::GamepadFrame::neutral(),elapsed);
    self.neutral-=1;log!("PAD_HELLO frames_left={}",self.neutral);
   }else if self.pulse{
    send_gamepad(rtc,input,seq,&xsx_native::rtc::input::GamepadFrame::idle_pulse(),elapsed);
-   self.pulse=false;self.last=Some(tokio::time::Instant::now());self.release=true;
+   self.pulse=false;self.last=Some(now);self.release=true;self.recheck_at=Some(now+IDLE_RETRY_SECONDS);
    log!("PAD_IDLE_PULSE");return PadStep::Pulse;
   }else if self.release{release_pad(rtc,control);self.release=false;log!("PAD_RELEASED");}
   else if self.in_warning_window(){self.reengage(rtc,control);}
+  else if self.needs_retry(now){self.retries_left-=1;log!("PAD_IDLE_RETRY attempts_left={}",self.retries_left);self.reengage(rtc,control);}
   PadStep::None
  }
 }
@@ -385,6 +398,11 @@ const KEEPALIVE_REJECTED_FAILURES:u32=3;
 // 会话在服务端到期后被主机断开：主机那边这个会话已经结束，第一次重试不用等 10 秒
 const TIME_LIMIT_RETRY_SECONDS:u64=3;
 const TIME_LIMIT_CODE:&str="SESSION_TIME_LIMIT";
+// 挂机时被主机按空闲规则断开（KickForBeingIdle）：这个会话本身是正常的，至少串了 10 分钟才被断，主机那边已经结束了它。
+// 不用等 10 秒，也不算连续失败：下一次空闲断开最早也在 10 分钟后，不会变成高频重试
+const IDLE_KICK_MARK:&str="KickForBeingIdle";
+const IDLE_KICK_RETRY_SECONDS:u64=3;
+fn is_idle_kicked(reason:&str)->bool{reason.contains(IDLE_KICK_MARK)}
 // 从「Keepalive HTTP 401 Unauthorized: …」里取出服务端回的状态码；网络错误没有状态码
 fn keepalive_status(error:&str)->Option<u16>{
  let digits=error.split_once("HTTP ")?.1.split(|c:char|!c.is_ascii_digit()).next()?;
@@ -438,12 +456,20 @@ async fn close_session(client:&XHomeClient,path:&str,keepalive:&Keepalive)->bool
 }
 // 建会话连续失败后的等待秒数：10、20、40、80，之后固定 120。
 // 一直 10 秒重试的话，主机状态不对时会被连续敲几个小时（真机上见过 6 小时 1300 次）。
-// 上一个会话是在服务端到期后被主机断开的：主机那边它已经结束，第一次不用等 10 秒
-fn retry_delay(consecutive_failures:u32,is_offline:bool,time_limited:bool)->u64{
+// 上一个会话是在服务端到期后被主机断开的：主机那边它已经结束，第一次不用等 10 秒。
+// 挂机时被主机按空闲规则断开的同理，而且不论之前连续失败过几次
+fn retry_delay(consecutive_failures:u32,is_offline:bool,time_limited:bool,idle_kicked:bool)->u64{
  if is_offline{return 60;}
+ if idle_kicked{return IDLE_KICK_RETRY_SECONDS;}
  if time_limited&&consecutive_failures<=1{return TIME_LIMIT_RETRY_SECONDS;}
  let steps:[u64;5]=[10,20,40,80,120];
  steps[(consecutive_failures.saturating_sub(1).min(4)) as usize]
+}
+// 一轮会话结束后新的连续失败次数：只数「建会话、串流」这一段的。
+// 主机不在线、会话正常结束、挂机时被主机按规则断开都不算，从头再来
+fn next_failures(before:u32,reason:&str)->u32{
+ let not_counted=reason.is_empty()||is_console_unavailable(reason)||is_hold(reason)||is_idle_kicked(reason);
+ if not_counted{0}else{before+1}
 }
 // 等待重试期间重写状态文件的最长间隔。状态文件超过 35 秒没更新，健康检查和管理页都按「接收端没反应」处理
 const HEALTH_REFRESH_INTERVAL:Duration=Duration::from_secs(20);
@@ -452,14 +478,15 @@ async fn schedule_retry(failures_before:u32,reason:&str,revision:u64,time_limite
  let offline=is_console_unavailable(reason);
  // 主机开着但先不建会话的那两种等待，和「主机不在线」同样处理：每 60 秒查一次，不计入连续失败
  let waiting=offline||is_hold(reason);
- // 连续失败只数「建会话、串流」这一段的：主机不在线和会话正常结束都不算，从头再来
- let failures=if reason.is_empty()||waiting{0}else{failures_before+1};
+ let failures=next_failures(failures_before,reason);
  // 「到期后才被断开」只对这一次断开有意义：会话正常结束就不算
  let time_limited=time_limited&&!reason.is_empty();
- let delay=retry_delay(failures,waiting,time_limited);
+ let idle_kicked=is_idle_kicked(reason);
+ let delay=retry_delay(failures,waiting,time_limited,idle_kicked);
  if !reason.is_empty() {
   let limit=if time_limited{" session_time_limit=true"}else{""};
-  log!("SESSION_RETRY delay_seconds={delay} failures={failures} reason={reason}{limit}");
+  let kick=if idle_kicked{" idle_kick=true"}else{""};
+  log!("SESSION_RETRY delay_seconds={delay} failures={failures} reason={reason}{limit}{kick}");
  }
  let code=if is_stream_service_down(reason){STREAM_SERVICE_DOWN_CODE}else if time_limited{TIME_LIMIT_CODE}else{""};
  let state=if waiting{"waiting_console"}else{"retrying"};
@@ -639,7 +666,9 @@ fn pass_sync_report(relay:Option<&mut MediaRelay>,feedback:&SenderFeedback,strea
        log!("IDLE_WARNING seconds_until_kick={seconds_until_kick} keepalive={idle_keepalive_enabled}");
        if idle_keepalive_enabled{pad.on_idle_warning(&mut rtc,control);}
       }
-      InboundMsg::ServerDisconnect(reason)=>bail!("{}",describe_disconnect(reason)),_=>{}
+      InboundMsg::ServerDisconnect(reason)=>bail!("{}",describe_disconnect(reason)),
+      InboundMsg::TouchLayout(layout)=>pad.on_touch_layout(layout),
+      _=>{}
      }},
      Event::MediaData(data)=>{
       if data.mid==video_mid{
@@ -710,17 +739,28 @@ mod tests {
  #[test]
  fn retry_waits_longer_after_each_failure_and_stops_growing(){
   // 主机在线时：10、20、40、80，之后固定 120
-  assert_eq!((1..=8).map(|n|retry_delay(n,false,false)).collect::<Vec<_>>(),[10,20,40,80,120,120,120,120]);
-  assert_eq!(retry_delay(0,false,false),10,"没有连续失败时和以前一样等 10 秒");
-  assert_eq!(retry_delay(0,true,false),60);
-  assert_eq!(retry_delay(50,true,false),60,"主机不在线时固定每 60 秒查一次，和失败多少次无关");
+  assert_eq!((1..=8).map(|n|retry_delay(n,false,false,false)).collect::<Vec<_>>(),[10,20,40,80,120,120,120,120]);
+  assert_eq!(retry_delay(0,false,false,false),10,"没有连续失败时和以前一样等 10 秒");
+  assert_eq!(retry_delay(0,true,false,false),60);
+  assert_eq!(retry_delay(50,true,false,false),60,"主机不在线时固定每 60 秒查一次，和失败多少次无关");
  }
  #[test]
  fn a_session_cut_after_the_time_limit_reconnects_sooner(){
-  assert_eq!(retry_delay(1,false,true),3,"到期后被主机断开，第一次只等 3 秒");
-  assert_eq!((2..=6).map(|n|retry_delay(n,false,true)).collect::<Vec<_>>(),[20,40,80,120,120],"重连再失败就回到原来的退避");
-  assert_eq!(retry_delay(1,true,true),60,"主机不在线时照旧每 60 秒查一次");
-  assert_eq!(retry_delay(1,false,false),10,"别的原因断开还是等 10 秒");
+  assert_eq!(retry_delay(1,false,true,false),3,"到期后被主机断开，第一次只等 3 秒");
+  assert_eq!((2..=6).map(|n|retry_delay(n,false,true,false)).collect::<Vec<_>>(),[20,40,80,120,120],"重连再失败就回到原来的退避");
+  assert_eq!(retry_delay(1,true,true,false),60,"主机不在线时照旧每 60 秒查一次");
+  assert_eq!(retry_delay(1,false,false,false),10,"别的原因断开还是等 10 秒");
+ }
+ #[test]
+ fn a_session_cut_for_idleness_reconnects_sooner_and_is_not_a_failure(){
+  let kicked=describe_disconnect(protocol::DisconnectReason::KickForBeingIdle);
+  assert!(is_idle_kicked(&kicked),"{kicked}");
+  assert_eq!(retry_delay(0,false,false,true),3,"挂机时被主机断开，只等 3 秒");
+  assert_eq!(retry_delay(50,false,false,true),3,"之前连续失败过几次也都等 3 秒：下一次空闲断开最早在 10 分钟后");
+  assert_eq!(retry_delay(1,true,true,true),60,"主机不在线时照旧每 60 秒查一次");
+  assert_eq!(next_failures(4,&kicked),0,"不算连续失败");
+  assert_eq!(next_failures(4,"Session failed to provision: x"),5,"别的失败照旧累加");
+  assert_eq!(next_failures(4,""),0,"会话正常结束也不算");
  }
  #[test]
  fn the_status_code_is_read_from_the_keepalive_error(){
@@ -904,6 +944,63 @@ mod tests {
   tokio::time::advance(Duration::from_secs(29)).await;
   assert_eq!(advance(&mut pad,ACTION_TICKS),vec![PadStep::None;ACTION_TICKS]);
   assert_eq!(pad.warned_at,None);
+ }
+ // ---- 系统界面没被关掉就补推 ----
+ // 补推之前要先重新注册虚拟手柄，所以比首次多占一个 tick：判断、等待、推、松开
+ const RETRY_TICKS:[PadStep;4]=[PadStep::None,PadStep::None,PadStep::Pulse,PadStep::None];
+ #[tokio::test(start_paused=true)]
+ async fn a_system_screen_that_stays_up_gets_up_to_two_more_nudges(){
+  let mut pad=PadPulse::default();let mut rtc=Rtc::new(Instant::now());
+  pad.on_touch_layout(TouchLayout::SystemScreen);
+  pad.on_idle_warning(&mut rtc,None);
+  assert_eq!(advance(&mut pad,ACTION_TICKS),vec![PadStep::None,PadStep::Pulse,PadStep::None,PadStep::None],"先推一下");
+  tokio::time::advance(IDLE_RETRY_SECONDS).await;
+  assert_eq!(advance(&mut pad,ACTION_TICKS),RETRY_TICKS,"界面还在，补推一下");
+  tokio::time::advance(IDLE_RETRY_SECONDS).await;
+  assert_eq!(advance(&mut pad,ACTION_TICKS),RETRY_TICKS,"再补一下");
+  tokio::time::advance(IDLE_RETRY_SECONDS).await;
+  assert_eq!(advance(&mut pad,ACTION_TICKS),vec![PadStep::None;ACTION_TICKS],"每轮最多补两次");
+  assert!(!pad.holds_pad(),"补推完照样松开");
+ }
+ #[tokio::test(start_paused=true)]
+ async fn a_nudge_that_closes_the_system_screen_is_not_repeated(){
+  let mut pad=PadPulse::default();let mut rtc=Rtc::new(Instant::now());
+  pad.on_touch_layout(TouchLayout::SystemScreen);
+  pad.on_idle_warning(&mut rtc,None);advance(&mut pad,ACTION_TICKS);
+  tokio::time::advance(Duration::from_millis(500)).await;pad.on_touch_layout(TouchLayout::Title);
+  tokio::time::advance(Duration::from_secs(60)).await;
+  assert_eq!(advance(&mut pad,ACTION_TICKS),vec![PadStep::None;ACTION_TICKS],"主机回到了游戏，不再推");
+ }
+ #[tokio::test(start_paused=true)]
+ async fn nothing_is_repeated_when_the_console_never_left_the_title(){
+  // 多数警告来的时候主机并没有切到系统界面：照旧只推一下
+  let mut pad=PadPulse::default();let mut rtc=Rtc::new(Instant::now());
+  pad.on_idle_warning(&mut rtc,None);advance(&mut pad,ACTION_TICKS);
+  tokio::time::advance(Duration::from_secs(60)).await;
+  assert_eq!(advance(&mut pad,ACTION_TICKS),vec![PadStep::None;ACTION_TICKS]);
+ }
+ #[tokio::test(start_paused=true)]
+ async fn a_system_screen_reported_after_the_nudge_still_triggers_a_retry(){
+  // 「切到系统界面」的消息可能比警告晚到一会儿
+  let mut pad=PadPulse::default();let mut rtc=Rtc::new(Instant::now());
+  pad.on_idle_warning(&mut rtc,None);advance(&mut pad,ACTION_TICKS);
+  tokio::time::advance(Duration::from_secs(1)).await;pad.on_touch_layout(TouchLayout::SystemScreen);
+  tokio::time::advance(IDLE_RETRY_SECONDS-Duration::from_secs(1)).await;
+  assert_eq!(advance(&mut pad,ACTION_TICKS),RETRY_TICKS);
+ }
+ #[tokio::test(start_paused=true)]
+ async fn each_warning_round_gets_its_own_retries(){
+  let mut pad=PadPulse::default();let mut rtc=Rtc::new(Instant::now());
+  pad.on_touch_layout(TouchLayout::SystemScreen);
+  pad.on_idle_warning(&mut rtc,None);advance(&mut pad,ACTION_TICKS);
+  for _ in 0..2{tokio::time::advance(IDLE_RETRY_SECONDS).await;advance(&mut pad,ACTION_TICKS);}
+  tokio::time::advance(IDLE_RETRY_SECONDS).await;
+  assert_eq!(advance(&mut pad,ACTION_TICKS),vec![PadStep::None;ACTION_TICKS],"这一轮的两次已经用完");
+  tokio::time::advance(Duration::from_secs(600)).await;
+  pad.on_idle_warning(&mut rtc,None);
+  assert_eq!(advance(&mut pad,ACTION_TICKS),vec![PadStep::None,PadStep::Pulse,PadStep::None,PadStep::None],"新一轮先推一下");
+  tokio::time::advance(IDLE_RETRY_SECONDS).await;
+  assert_eq!(advance(&mut pad,ACTION_TICKS),RETRY_TICKS,"新一轮又能补推");
  }
  #[test]
  fn inbound_messages_are_grouped_by_type_and_target(){
